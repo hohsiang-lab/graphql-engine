@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use super::NonNullGraphqlVariablesValidation;
 use super::collect;
+use super::directives;
 use super::error::*;
 use super::input;
 use super::variables;
@@ -40,7 +41,7 @@ where
         fragments,
         variables,
         selection_type,
-        Vec::from([(&reachability, Vec::from([&selection_set.items]))]),
+        Vec::from([(&reachability, Vec::from([(true, &selection_set.items)]))]),
         validate_non_null_graphql_variables,
     )
 }
@@ -57,7 +58,7 @@ fn normalize_selection_sets<'q, 's, S: schema::SchemaContext, NSGet: schema::Nam
     selection_set_groups: Vec<(
         // field path
         &Vec<&'s ast::TypeName>,
-        Vec<&'q Vec<spanning::Spanning<executable::Selection>>>,
+        Vec<(bool, &'q Vec<spanning::Spanning<executable::Selection>>)>,
     )>,
     validate_non_null_graphql_variables: &NonNullGraphqlVariablesValidation,
 ) -> Result<normalized::SelectionSet<'s, S>>
@@ -66,17 +67,26 @@ where
 {
     let mut fields = Vec::new();
     for (path, selection_sets) in selection_set_groups {
-        for selection_set in selection_sets {
+        for (included, selection_set) in selection_sets {
             collect::collect_fields(
                 namespaced_getter,
                 schema,
                 fragments,
+                included,
+                &|selection_directives| {
+                    directives::included(namespaced_getter, schema, variables, selection_directives)
+                },
                 path,
                 selection_type,
                 selection_set,
                 &mut fields,
             )?;
         }
+    }
+    // An absent selection set remains invalid. A syntactically valid set whose
+    // fields are all conditionally excluded produces an empty response object.
+    if fields.is_empty() {
+        return Err(Error::FieldSelectionSetIsEmpty);
     }
     let field_map = fields.iter().fold(IndexMap::new(), |mut acc, field| {
         let alias = field.alias;
@@ -137,12 +147,20 @@ where
         None
     };
 
-    if normalized_fields.is_empty() {
-        Err(Error::FieldSelectionSetIsEmpty)?;
+    // Preserve the first included occurrence, particularly for serial mutation
+    // order. An earlier excluded alias must not move a later mutation forward.
+    let mut ordered_fields = IndexMap::new();
+    for field in &fields {
+        if field.reachable && field.included {
+            let alias = ast::Alias(field.alias.clone());
+            if let Some(normalized_field) = normalized_fields.swap_remove(&alias) {
+                ordered_fields.insert(alias, normalized_field);
+            }
+        }
     }
 
     Ok(normalized::SelectionSet {
-        fields: normalized_fields,
+        fields: ordered_fields,
         type_name: type_name_response.cloned(),
     })
 }
@@ -197,7 +215,7 @@ where
         }
         let mut selection_sets = Vec::with_capacity(fields.len());
         if let Some(selection_set) = &canonical_field.field.selection_set {
-            selection_sets.push(&selection_set.item.items);
+            selection_sets.push((canonical_field.included, &selection_set.item.items));
         }
         for field in fields.tail() {
             if field.field.name.item != canonical_field.field.name.item {
@@ -207,8 +225,6 @@ where
                     field2: field.field.name.item.clone(),
                 });
             }
-            // TODO deal with directives
-            // let this_directives = normalize_directives( schema, &field.field.directives)?;
             let this_arguments = normalize_arguments(
                 namespaced_getter,
                 schema,
@@ -228,7 +244,7 @@ where
             }
             // the field can be merged so we collect the selection set
             if let Some(selection_set) = &field.field.selection_set {
-                selection_sets.push(&selection_set.item.items);
+                selection_sets.push((field.included, &selection_set.item.items));
             }
         }
         let field_call = normalized::FieldCall {
@@ -239,7 +255,7 @@ where
             },
             arguments,
         };
-        if canonical_field.reachable {
+        if fields.iter().any(|field| field.reachable && field.included) {
             field_calls.insert(reachability.iter().copied().cloned().collect(), field_call);
         }
         alias_selection_sets.push((reachability, selection_sets));

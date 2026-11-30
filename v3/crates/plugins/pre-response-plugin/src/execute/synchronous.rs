@@ -23,10 +23,10 @@ pub enum ErrorResponse {
 impl ErrorResponse {
     pub fn into_graphql_error(self, plugin_name: &str) -> lang_graphql::http::GraphQLError {
         match self {
-            Self::UserError(error) => lang_graphql::http::GraphQLError {
+            Self::UserError(_error) => lang_graphql::http::GraphQLError {
                 message: format!("User error in pre-response plugin: {plugin_name}"),
                 path: None,
-                extensions: Some(lang_graphql::http::Extensions { details: error }),
+                extensions: None,
                 is_internal: false,
             },
             Self::InternalError(_error) => lang_graphql::http::GraphQLError {
@@ -119,7 +119,7 @@ pub async fn execute_sync_pre_response_plugins(
                 response = Cow::Owned(new_response);
             }
             RawPreResponsePluginResponse::ReturnError { plugin_name, error } => {
-                if plugin_config.config.on_plugin_failure == OnPluginFailure::Continue {
+                if plugin_config.config.on_plugin_failure == OnPluginFailure::Fail {
                     return Ok(PreResponsePluginResponse::ReturnError { plugin_name, error });
                 }
             }
@@ -164,6 +164,12 @@ pub async fn execute_plugin(
         StatusCode::NO_CONTENT => Ok(RawPreResponsePluginResponse::Continue),
         StatusCode::OK => {
             let body = response.json().await.map_err(Error::ReqwestError)?;
+            if !lang_graphql::http::is_valid_response_value(&body) {
+                return Ok(RawPreResponsePluginResponse::ReturnError {
+                    plugin_name: config.name.clone(),
+                    error: ErrorResponse::InternalError(None),
+                });
+            }
             Ok(RawPreResponsePluginResponse::ContinueWithResponse(body))
         }
         StatusCode::BAD_REQUEST => {

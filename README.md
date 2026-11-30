@@ -3,6 +3,17 @@
 
 # Hasura GraphQL Engine
 
+## Hohsiang engine distribution
+
+This fork maintains our Hasura V3 engine changes directly in `v3/`: conditional
+GraphQL directives, bounded lifecycle hooks, and validated response replacement
+for HTTP and WebSocket requests. The release image is
+[`devhohing/hasura-engine`](https://hub.docker.com/r/devhohing/hasura-engine)
+(`linux/amd64`).
+
+See [build, test, and release instructions](packaging/hohsiang-engine/README.md)
+for the pinned source provenance, regression suite, and Docker Hub workflow.
+
 The Hasura engine is an open source project which supercharges the building of modern applications by providing access
 to data via a single, composable, secure API endpoint.
 

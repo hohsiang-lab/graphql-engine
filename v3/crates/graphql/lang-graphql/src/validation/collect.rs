@@ -121,6 +121,7 @@ pub(super) struct CollectedField<'q, 's, S: schema::SchemaContext> {
     pub info: FieldInfo<'s, S>,
     pub field_path: Vec<&'s ast::TypeName>,
     pub reachable: bool,
+    pub included: bool,
     pub field: &'q executable::Field,
 }
 
@@ -134,6 +135,8 @@ fn collect_fields_from_fragment<
     namespaced_getter: &NSGet,
     schema: &'s schema::Schema<S>,
     fragments: &HashMap<&'q ast::Name, &'q executable::FragmentDefinition>,
+    included: bool,
+    evaluate_directives: &impl Fn(&[spanning::Spanning<executable::Directive>]) -> Result<bool>,
 
     field_path: &Vec<&'s ast::TypeName>,
     selection_type: &SelectableType<'s, S>,
@@ -200,6 +203,8 @@ fn collect_fields_from_fragment<
         namespaced_getter,
         schema,
         fragments,
+        included,
+        evaluate_directives,
         &fragment_field_path,
         fragment_selection_type,
         &fragment_reachability,
@@ -220,6 +225,8 @@ pub(super) fn collect_fields<
     namespaced_getter: &NSGet,
     schema: &'s schema::Schema<S>,
     fragments: &HashMap<&'q ast::Name, &'q executable::FragmentDefinition>,
+    included: bool,
+    evaluate_directives: &impl Fn(&[spanning::Spanning<executable::Directive>]) -> Result<bool>,
     field_path: &Vec<&'s ast::TypeName>,
     selection_type: &SelectableType<'s, S>,
     selection_set: &'q [spanning::Spanning<executable::Selection>],
@@ -233,6 +240,8 @@ pub(super) fn collect_fields<
         namespaced_getter,
         schema,
         fragments,
+        included,
+        evaluate_directives,
         field_path,
         selection_type,
         &selection_type.possible_types,
@@ -247,6 +256,8 @@ fn collect_fields_internal<'q, 's, S: schema::SchemaContext, NSGet: schema::Name
     namespaced_getter: &NSGet,
     schema: &'s schema::Schema<S>,
     fragments: &HashMap<&'q ast::Name, &'q executable::FragmentDefinition>,
+    included: bool,
+    evaluate_directives: &impl Fn(&[spanning::Spanning<executable::Directive>]) -> Result<bool>,
     field_path: &Vec<&'s ast::TypeName>,
     selection_type: &SelectableType<'s, S>,
     selection_set_reachability: &HashSet<&'s ast::TypeName>,
@@ -257,6 +268,7 @@ fn collect_fields_internal<'q, 's, S: schema::SchemaContext, NSGet: schema::Name
     for selection in selection_set {
         match &selection.item {
             executable::Selection::Field(field) => {
+                let included = evaluate_directives(&field.directives)? && included;
                 let field_info =
                     selection_type.lookup_field(namespaced_getter, &field.name.item)?;
                 let alias = &field
@@ -285,9 +297,11 @@ fn collect_fields_internal<'q, 's, S: schema::SchemaContext, NSGet: schema::Name
                     info: refined_field_info,
                     field,
                     reachable: !selection_set_reachability.is_empty(),
+                    included,
                 });
             }
             executable::Selection::FragmentSpread(spread) => {
+                let included = evaluate_directives(&spread.directives)? && included;
                 let fragment_name = &spread.fragment_name.item;
                 let fragment_definition = fragments
                     .get(&spread.fragment_name.item)
@@ -305,6 +319,8 @@ fn collect_fields_internal<'q, 's, S: schema::SchemaContext, NSGet: schema::Name
                     namespaced_getter,
                     schema,
                     fragments,
+                    included,
+                    evaluate_directives,
                     field_path,
                     selection_type,
                     selection_sub_type,
@@ -315,6 +331,7 @@ fn collect_fields_internal<'q, 's, S: schema::SchemaContext, NSGet: schema::Name
                 )?;
             }
             executable::Selection::InlineFragment(spread) => {
+                let included = evaluate_directives(&spread.directives)? && included;
                 let fragment_selection_type = match &spread.type_condition {
                     Some(type_condition) => {
                         let fragment_type_name = &type_condition.item.on.item;
@@ -332,6 +349,8 @@ fn collect_fields_internal<'q, 's, S: schema::SchemaContext, NSGet: schema::Name
                     namespaced_getter,
                     schema,
                     fragments,
+                    included,
+                    evaluate_directives,
                     field_path,
                     selection_type,
                     selection_sub_type,

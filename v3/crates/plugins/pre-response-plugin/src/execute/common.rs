@@ -143,6 +143,7 @@ pub(crate) fn build_request(
 
     let mut request_builder = http_client
         .post(plugin_url.value.clone())
+        .timeout(std::time::Duration::from_secs(10))
         .headers(pre_plugin_headers);
     let mut request_body = PreResponsePluginRequestBody {
         session: None,

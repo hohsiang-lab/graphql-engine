@@ -317,6 +317,7 @@ where
 
     let mut request_builder = http_client
         .post(pre_ndc_response_plugin.url.value.clone())
+        .timeout(std::time::Duration::from_secs(10))
         .headers(http_headers);
 
     let mut request_body = PreNdcResponsePluginRequestBody {

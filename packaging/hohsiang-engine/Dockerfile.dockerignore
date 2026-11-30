@@ -1,0 +1,12 @@
+# Paths are relative to the repository-root build context.
+**
+!v3/
+!v3/**
+!packaging/
+!packaging/hohsiang-engine/
+!packaging/hohsiang-engine/**
+**/target
+**/.git
+**/node_modules
+**/__pycache__
+**/*.pyc

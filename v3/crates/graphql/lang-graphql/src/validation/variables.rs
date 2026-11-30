@@ -159,6 +159,15 @@ impl<'q, 's, S: schema::SchemaContext> Variables<'q, 's, S> {
                 })?;
         let variable_definition = &variable.definition;
         let variable_type = &variable_definition.var_type.item;
+        // A supplied value cannot make an invalid declared default valid.
+        if let Some(default_value) = &variable_definition.default_value {
+            VariableValue::Default(&default_value.item, variable_type).normalize(
+                &variable.input_schema,
+                schema,
+                namespaced_getter,
+                validate_non_null_graphql_variables,
+            )?;
+        }
 
         // Ideally we would want to call are_types_compatible(location_type, variable_type) but a
         // default value can be provided despite variable_type being nullable through a variable's
@@ -166,8 +175,15 @@ impl<'q, 's, S: schema::SchemaContext> Variables<'q, 's, S> {
         // for this condition first and then call 'are_types_compatible'
         //
         let variable_spread_allowed = if location_type.default_value().is_some()
-            || variable_definition.default_value.is_some()
-        {
+            || variable_definition
+                .default_value
+                .as_ref()
+                .is_some_and(|value| {
+                    !matches!(
+                        value.item,
+                        gql::ConstValue::SimpleValue(gql::SimpleValue::Null)
+                    )
+                }) {
             are_base_types_compatible(&variable_type.base, &location_type.type_().base)
         } else {
             are_types_compatible(variable_type, location_type.type_())

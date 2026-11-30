@@ -8,6 +8,7 @@ use crate::normalized_ast as normalized;
 use crate::{http, schema};
 
 mod collect;
+mod directives;
 mod error;
 pub mod input;
 pub mod selection_set;
@@ -44,6 +45,7 @@ pub fn normalize_request<'s, S: schema::SchemaContext, NSGet: schema::Namespaced
                 }
             }
             executable::ExecutableDefinition::Fragment(fragment) => {
+                directives::reject_non_selection_location(&fragment.directives)?;
                 if fragments.insert(&fragment.name.item, fragment).is_some() {
                     return Err(Error::DuplicateFragmentDefinitions {
                         fragment_name: fragment.name.item.clone(),
@@ -152,6 +154,7 @@ pub fn normalize_operation<'q, 's, S: schema::SchemaContext, NSGet: schema::Name
     variable_values: &'q VariableValues,
     validate_non_null_graphql_variables: &NonNullGraphqlVariablesValidation,
 ) -> Result<normalized::Operation<'s, S>> {
+    directives::reject_non_selection_location(&operation.directives)?;
     // Build variables context
     let variables = variables::Variables::new(
         operation,

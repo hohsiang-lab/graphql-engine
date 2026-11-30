@@ -89,6 +89,45 @@ pub struct Response {
     pub errors: Option<NonEmpty<GraphQLError>>,
 }
 
+/// Validate a lifecycle hook replacement against this engine's GraphQL envelope.
+/// A bare null or malformed error is never a successful replacement response.
+pub fn is_valid_response_value(value: &serde_json::Value) -> bool {
+    let Some(envelope) = value.as_object() else {
+        return false;
+    };
+    if envelope.keys().any(|key| key != "data" && key != "errors") {
+        return false;
+    }
+    let has_data = match envelope.get("data") {
+        Some(serde_json::Value::Object(_)) => true,
+        Some(serde_json::Value::Null) | None => false,
+        _ => return false,
+    };
+    match envelope.get("errors") {
+        None => has_data,
+        Some(serde_json::Value::Array(errors)) if !errors.is_empty() => {
+            errors.iter().all(|error| {
+                let Some(error) = error.as_object() else {
+                    return false;
+                };
+                error.keys().all(|key| {
+                    key == "message" || key == "path" || key == "extensions"
+                }) && error.get("message").and_then(serde_json::Value::as_str)
+                    .is_some_and(|message| !message.is_empty())
+                    && error.get("path").is_none_or(|path| {
+                        path.as_array().is_some_and(|segments| {
+                            segments.iter().all(|segment| {
+                                segment.is_string() || segment.as_u64().is_some()
+                            })
+                        })
+                    })
+                    && error.get("extensions").is_none_or(serde_json::Value::is_object)
+            })
+        }
+        _ => false,
+    }
+}
+
 impl Response {
     pub fn ok(data: IndexMap<ast::Alias, serde_json::Value>) -> Self {
         Self {
@@ -212,6 +251,43 @@ mod tests {
     use super::PathSegment;
     use crate::ast::common::Name;
     use serde_json;
+
+    #[test]
+    fn test_plugin_response_value_accepts_graphql_envelopes() {
+        for value in [
+            serde_json::json!({"data": {}}),
+            serde_json::json!({"data": {"records": [{"phone": "****5678"}]}}),
+            serde_json::json!({"data": null, "errors": [{"message": "PermissionDenied"}]}),
+            serde_json::json!({"errors": [{"message": "InvalidArgument"}]}),
+            serde_json::json!({"data": {"records": null}, "errors": [{
+                "message": "denied", "path": ["records", 0], "extensions": {"details": null}
+            }]}),
+        ] {
+            assert!(super::is_valid_response_value(&value));
+        }
+    }
+
+    #[test]
+    fn test_plugin_response_value_rejects_malformed_replacements() {
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!("synthetic private phone 0912345678"),
+            serde_json::json!({}),
+            serde_json::json!({"data": null}),
+            serde_json::json!({"data": []}),
+            serde_json::json!({"data": {}, "private": "0912345678"}),
+            serde_json::json!({"data": null, "errors": []}),
+            serde_json::json!({"data": null, "errors": "0912345678"}),
+            serde_json::json!({"errors": [null]}),
+            serde_json::json!({"errors": [{"message": ""}]}),
+            serde_json::json!({"errors": [{"message": 123}]}),
+            serde_json::json!({"errors": [{"message": "denied", "private": "0912345678"}]}),
+            serde_json::json!({"errors": [{"message": "denied", "path": [-1]}]}),
+            serde_json::json!({"errors": [{"message": "denied", "extensions": "0912345678"}]}),
+        ] {
+            assert!(!super::is_valid_response_value(&value));
+        }
+    }
 
     #[test]
     fn test_path_serializing() {

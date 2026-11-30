@@ -121,12 +121,10 @@ pub async fn handle_subscribe<M: WebSocketMetrics>(
                                             .await;
                                     }
                                     pre_parse_plugin::PreParsePluginResponse::Return(bytes) => {
-                                        // Send the plugin response to the client
-                                        connection
-                                            .send(ws::Message::Raw(
-                                                axum::extract::ws::Message::Binary(bytes),
-                                            ))
-                                            .await;
+                                        send_custom_graphql_response(
+                                            operation_id.clone(), bytes, &connection, true,
+                                        )
+                                        .await;
                                     }
                                     pre_parse_plugin::PreParsePluginResponse::ReturnError {
                                         plugin_name,
@@ -583,6 +581,56 @@ async fn send_complete<M>(operation_id: OperationId, connection: &ws::Connection
         .await;
 }
 
+/// Frame lifecycle hook replacements as protocol messages, never raw binary JSON.
+/// Error-only replacements terminate the operation; malformed bodies become safe errors.
+async fn send_custom_graphql_response<M: WebSocketMetrics>(
+    operation_id: OperationId,
+    bytes: Vec<u8>,
+    connection: &ws::Connection<M>,
+    complete_after_response: bool,
+) -> bool {
+    let response = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .filter(lang_graphql::http::is_valid_response_value);
+    let Some(response) = response else {
+        send_graphql_errors(
+            operation_id,
+            NonEmpty::new(lang_graphql::http::GraphQLError {
+                message: "Invalid GraphQL response from lifecycle plugin".to_owned(),
+                path: None,
+                extensions: None,
+                is_internal: true,
+            }),
+            connection,
+        )
+        .await;
+        return true;
+    };
+    let is_error = response.get("data").is_none_or(serde_json::Value::is_null);
+    let frame = if is_error {
+        serde_json::json!({
+            "id": operation_id,
+            "type": "error",
+            "payload": response["errors"],
+        })
+    } else {
+        serde_json::json!({
+            "id": operation_id,
+            "type": "next",
+            "payload": response,
+        })
+    };
+    connection
+        .send(ws::Message::Raw(axum::extract::ws::Message::Text(
+            frame.to_string(),
+        )))
+        .await;
+    if complete_after_response && !is_error {
+        send_complete(operation_id, connection).await;
+    }
+    is_error
+}
+
 /// A helper enum to represent a GraphQL response.
 enum GraphQLResponse {
     Ok(lang_graphql::http::Response),
@@ -676,9 +724,7 @@ async fn send_single_result_operation_response<M: WebSocketMetrics>(
             }
         }
         GraphQLResponseOrCustomResponse::CustomResponse(bytes) => {
-            connection
-                .send(ws::Message::Raw(axum::extract::ws::Message::Binary(bytes)))
-                .await;
+            send_custom_graphql_response(operation_id, bytes, connection, true).await;
         }
     }
 }
@@ -738,9 +784,8 @@ async fn send_subscription_operation_response<M: WebSocketMetrics>(
                 }
             }
             GraphQLResponseOrCustomResponse::CustomResponse(bytes) => {
-                connection
-                    .send(ws::Message::Raw(axum::extract::ws::Message::Binary(bytes)))
-                    .await;
+                stop_subscription =
+                    send_custom_graphql_response(operation_id, bytes, connection, false).await;
             }
         }
     }
