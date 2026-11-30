@@ -1,5 +1,5 @@
 mod graphql;
-pub use graphql::{handle_explain_request, handle_request, handle_websocket_request};
+pub use graphql::{handle_request, handle_websocket_request};
 mod jsonapi;
 pub use jsonapi::create_json_api_router;
 
@@ -18,7 +18,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::{
     EngineState, StartupError, authentication_middleware, build_cors_layer,
-    explain_request_tracing_middleware, graphql_request_tracing_middleware,
+    graphql_request_tracing_middleware,
     middleware::pre_route_request_tracing_middleware, plugins_middleware,
 };
 
@@ -59,25 +59,6 @@ pub fn get_base_routes(state: EngineState, request_body_limit: usize) -> Router 
         .layer(TraceLayer::new_for_http())
         .with_state(state.clone());
 
-    let explain_route = Router::new()
-        .route("/v1/explain", post(handle_explain_request))
-        .layer(axum::middleware::from_fn_with_state(
-            graphql_frontend::build_state_with_middleware_error_converter(()),
-            hasura_authn_core::resolve_session,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            graphql_frontend::build_state_with_middleware_error_converter(state.clone()),
-            authentication_middleware,
-        ))
-        .layer(axum::middleware::from_fn(
-            explain_request_tracing_middleware,
-        ))
-        // *PLEASE DO NOT ADD ANY MIDDLEWARE
-        // BEFORE THE `explain_request_tracing_middleware`*
-        // Refer to it for more details.
-        .layer(TraceLayer::new_for_http())
-        .with_state(state.clone());
-
     let health_route = Router::new().route("/health", get(handle_health));
 
     let pre_route_router = Router::new()
@@ -96,8 +77,8 @@ pub fn get_base_routes(state: EngineState, request_body_limit: usize) -> Router 
         .merge(graphql_route)
         // The '/graphql' route for websocket
         .merge(graphql_ws_route)
-        // The '/v1/explain' route
-        .merge(explain_route)
+        // HTTP explain bypasses response hooks; keep it unregistered.
+        // The internal planner remains available to engine internals.
         // The '/health' route
         .merge(health_route)
         // The '/*path' route

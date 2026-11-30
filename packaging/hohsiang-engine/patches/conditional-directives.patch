@@ -1,0 +1,1055 @@
+diff --git a/v3/crates/plugins/pre-parse-plugin/src/execute.rs b/v3/crates/plugins/pre-parse-plugin/src/execute.rs
+--- a/v3/crates/plugins/pre-parse-plugin/src/execute.rs
++++ b/v3/crates/plugins/pre-parse-plugin/src/execute.rs
+@@ -210,3 +210,4 @@
+     let mut request_builder = http_client
+         .post(config.url.value.clone())
++        .timeout(std::time::Duration::from_secs(10))
+         .headers(pre_plugin_headers);
+diff --git a/v3/crates/plugins/pre-response-plugin/src/execute/common.rs b/v3/crates/plugins/pre-response-plugin/src/execute/common.rs
+--- a/v3/crates/plugins/pre-response-plugin/src/execute/common.rs
++++ b/v3/crates/plugins/pre-response-plugin/src/execute/common.rs
+@@ -144,3 +144,4 @@
+     let mut request_builder = http_client
+         .post(plugin_url.value.clone())
++        .timeout(std::time::Duration::from_secs(10))
+         .headers(pre_plugin_headers);
+diff --git a/v3/crates/plugins/pre-ndc-request-plugin/src/execute.rs b/v3/crates/plugins/pre-ndc-request-plugin/src/execute.rs
+--- a/v3/crates/plugins/pre-ndc-request-plugin/src/execute.rs
++++ b/v3/crates/plugins/pre-ndc-request-plugin/src/execute.rs
+@@ -335,3 +335,4 @@
+     let mut request_builder = http_client
+         .post(pre_ndc_request_plugin.url.value.clone())
++        .timeout(std::time::Duration::from_secs(10))
+         .headers(http_headers);
+diff --git a/v3/crates/plugins/pre-ndc-response-plugin/src/execute.rs b/v3/crates/plugins/pre-ndc-response-plugin/src/execute.rs
+--- a/v3/crates/plugins/pre-ndc-response-plugin/src/execute.rs
++++ b/v3/crates/plugins/pre-ndc-response-plugin/src/execute.rs
+@@ -318,3 +318,4 @@
+     let mut request_builder = http_client
+         .post(pre_ndc_response_plugin.url.value.clone())
++        .timeout(std::time::Duration::from_secs(10))
+         .headers(http_headers);
+diff --git a/v3/crates/graphql/lang-graphql/src/validation.rs b/v3/crates/graphql/lang-graphql/src/validation.rs
+index bc94b3e..fac7c61 100644
+--- a/v3/crates/graphql/lang-graphql/src/validation.rs
++++ b/v3/crates/graphql/lang-graphql/src/validation.rs
+@@ -8,6 +8,7 @@ use crate::normalized_ast as normalized;
+ use crate::{http, schema};
+ 
+ mod collect;
++mod directives;
+ mod error;
+ pub mod input;
+ pub mod selection_set;
+@@ -44,6 +45,7 @@ pub fn normalize_request<'s, S: schema::SchemaContext, NSGet: schema::Namespaced
+                 }
+             }
+             executable::ExecutableDefinition::Fragment(fragment) => {
++                directives::reject_non_selection_location(&fragment.directives)?;
+                 if fragments.insert(&fragment.name.item, fragment).is_some() {
+                     return Err(Error::DuplicateFragmentDefinitions {
+                         fragment_name: fragment.name.item.clone(),
+@@ -152,6 +154,7 @@ pub fn normalize_operation<'q, 's, S: schema::SchemaContext, NSGet: schema::Name
+     variable_values: &'q VariableValues,
+     validate_non_null_graphql_variables: &NonNullGraphqlVariablesValidation,
+ ) -> Result<normalized::Operation<'s, S>> {
++    directives::reject_non_selection_location(&operation.directives)?;
+     // Build variables context
+     let variables = variables::Variables::new(
+         operation,
+diff --git a/v3/crates/graphql/lang-graphql/src/validation/collect.rs b/v3/crates/graphql/lang-graphql/src/validation/collect.rs
+index 3c5ec0c..496161d 100644
+--- a/v3/crates/graphql/lang-graphql/src/validation/collect.rs
++++ b/v3/crates/graphql/lang-graphql/src/validation/collect.rs
+@@ -121,6 +121,7 @@ pub(super) struct CollectedField<'q, 's, S: schema::SchemaContext> {
+     pub info: FieldInfo<'s, S>,
+     pub field_path: Vec<&'s ast::TypeName>,
+     pub reachable: bool,
++    pub included: bool,
+     pub field: &'q executable::Field,
+ }
+ 
+@@ -134,6 +135,8 @@ fn collect_fields_from_fragment<
+     namespaced_getter: &NSGet,
+     schema: &'s schema::Schema<S>,
+     fragments: &HashMap<&'q ast::Name, &'q executable::FragmentDefinition>,
++    included: bool,
++    evaluate_directives: &impl Fn(&[spanning::Spanning<executable::Directive>]) -> Result<bool>,
+ 
+     field_path: &Vec<&'s ast::TypeName>,
+     selection_type: &SelectableType<'s, S>,
+@@ -200,6 +203,8 @@ fn collect_fields_from_fragment<
+         namespaced_getter,
+         schema,
+         fragments,
++        included,
++        evaluate_directives,
+         &fragment_field_path,
+         fragment_selection_type,
+         &fragment_reachability,
+@@ -220,6 +225,8 @@ pub(super) fn collect_fields<
+     namespaced_getter: &NSGet,
+     schema: &'s schema::Schema<S>,
+     fragments: &HashMap<&'q ast::Name, &'q executable::FragmentDefinition>,
++    included: bool,
++    evaluate_directives: &impl Fn(&[spanning::Spanning<executable::Directive>]) -> Result<bool>,
+     field_path: &Vec<&'s ast::TypeName>,
+     selection_type: &SelectableType<'s, S>,
+     selection_set: &'q [spanning::Spanning<executable::Selection>],
+@@ -233,6 +240,8 @@ pub(super) fn collect_fields<
+         namespaced_getter,
+         schema,
+         fragments,
++        included,
++        evaluate_directives,
+         field_path,
+         selection_type,
+         &selection_type.possible_types,
+@@ -247,6 +256,8 @@ fn collect_fields_internal<'q, 's, S: schema::SchemaContext, NSGet: schema::Name
+     namespaced_getter: &NSGet,
+     schema: &'s schema::Schema<S>,
+     fragments: &HashMap<&'q ast::Name, &'q executable::FragmentDefinition>,
++    included: bool,
++    evaluate_directives: &impl Fn(&[spanning::Spanning<executable::Directive>]) -> Result<bool>,
+     field_path: &Vec<&'s ast::TypeName>,
+     selection_type: &SelectableType<'s, S>,
+     selection_set_reachability: &HashSet<&'s ast::TypeName>,
+@@ -257,6 +268,7 @@ fn collect_fields_internal<'q, 's, S: schema::SchemaContext, NSGet: schema::Name
+     for selection in selection_set {
+         match &selection.item {
+             executable::Selection::Field(field) => {
++                let included = evaluate_directives(&field.directives)? && included;
+                 let field_info =
+                     selection_type.lookup_field(namespaced_getter, &field.name.item)?;
+                 let alias = &field
+@@ -285,9 +297,11 @@ fn collect_fields_internal<'q, 's, S: schema::SchemaContext, NSGet: schema::Name
+                     info: refined_field_info,
+                     field,
+                     reachable: !selection_set_reachability.is_empty(),
++                    included,
+                 });
+             }
+             executable::Selection::FragmentSpread(spread) => {
++                let included = evaluate_directives(&spread.directives)? && included;
+                 let fragment_name = &spread.fragment_name.item;
+                 let fragment_definition = fragments
+                     .get(&spread.fragment_name.item)
+@@ -305,6 +319,8 @@ fn collect_fields_internal<'q, 's, S: schema::SchemaContext, NSGet: schema::Name
+                     namespaced_getter,
+                     schema,
+                     fragments,
++                    included,
++                    evaluate_directives,
+                     field_path,
+                     selection_type,
+                     selection_sub_type,
+@@ -315,6 +331,7 @@ fn collect_fields_internal<'q, 's, S: schema::SchemaContext, NSGet: schema::Name
+                 )?;
+             }
+             executable::Selection::InlineFragment(spread) => {
++                let included = evaluate_directives(&spread.directives)? && included;
+                 let fragment_selection_type = match &spread.type_condition {
+                     Some(type_condition) => {
+                         let fragment_type_name = &type_condition.item.on.item;
+@@ -332,6 +349,8 @@ fn collect_fields_internal<'q, 's, S: schema::SchemaContext, NSGet: schema::Name
+                     namespaced_getter,
+                     schema,
+                     fragments,
++                    included,
++                    evaluate_directives,
+                     field_path,
+                     selection_type,
+                     selection_sub_type,
+diff --git a/v3/crates/graphql/lang-graphql/src/validation/error.rs b/v3/crates/graphql/lang-graphql/src/validation/error.rs
+index 4e32575..b5ae549 100644
+--- a/v3/crates/graphql/lang-graphql/src/validation/error.rs
++++ b/v3/crates/graphql/lang-graphql/src/validation/error.rs
+@@ -6,6 +6,11 @@ pub type Result<T> = core::result::Result<T, Error>;
+ 
+ #[derive(Error, Debug, Clone)]
+ pub enum Error {
++    #[error("invalid @{directive_name}: {reason}")]
++    InvalidConditionalDirective {
++        directive_name: ast::Name,
++        reason: &'static str,
++    },
+     #[error("fragment cycle detected through: {0:?}")]
+     CycleDetected(Vec<ast::Name>),
+     // TODO, this error isn't thrown yet
+diff --git a/v3/crates/graphql/lang-graphql/src/validation/selection_set.rs b/v3/crates/graphql/lang-graphql/src/validation/selection_set.rs
+index d6118b3..24e18a2 100644
+--- a/v3/crates/graphql/lang-graphql/src/validation/selection_set.rs
++++ b/v3/crates/graphql/lang-graphql/src/validation/selection_set.rs
+@@ -5,6 +5,7 @@ use std::collections::HashMap;
+ 
+ use super::NonNullGraphqlVariablesValidation;
+ use super::collect;
++use super::directives;
+ use super::error::*;
+ use super::input;
+ use super::variables;
+@@ -40,7 +41,7 @@ where
+         fragments,
+         variables,
+         selection_type,
+-        Vec::from([(&reachability, Vec::from([&selection_set.items]))]),
++        Vec::from([(&reachability, Vec::from([(true, &selection_set.items)]))]),
+         validate_non_null_graphql_variables,
+     )
+ }
+@@ -57,7 +58,7 @@ fn normalize_selection_sets<'q, 's, S: schema::SchemaContext, NSGet: schema::Nam
+     selection_set_groups: Vec<(
+         // field path
+         &Vec<&'s ast::TypeName>,
+-        Vec<&'q Vec<spanning::Spanning<executable::Selection>>>,
++        Vec<(bool, &'q Vec<spanning::Spanning<executable::Selection>>)>,
+     )>,
+     validate_non_null_graphql_variables: &NonNullGraphqlVariablesValidation,
+ ) -> Result<normalized::SelectionSet<'s, S>>
+@@ -66,11 +67,15 @@ where
+ {
+     let mut fields = Vec::new();
+     for (path, selection_sets) in selection_set_groups {
+-        for selection_set in selection_sets {
++        for (included, selection_set) in selection_sets {
+             collect::collect_fields(
+                 namespaced_getter,
+                 schema,
+                 fragments,
++                included,
++                &|selection_directives| {
++                    directives::included(namespaced_getter, schema, variables, selection_directives)
++                },
+                 path,
+                 selection_type,
+                 selection_set,
+@@ -78,6 +83,11 @@ where
+             )?;
+         }
+     }
++    // An absent selection set remains invalid. A syntactically valid set whose
++    // fields are all conditionally excluded produces an empty response object.
++    if fields.is_empty() {
++        return Err(Error::FieldSelectionSetIsEmpty);
++    }
+     let field_map = fields.iter().fold(IndexMap::new(), |mut acc, field| {
+         let alias = field.alias;
+         acc.entry(alias)
+@@ -137,12 +147,20 @@ where
+         None
+     };
+ 
+-    if normalized_fields.is_empty() {
+-        Err(Error::FieldSelectionSetIsEmpty)?;
++    // Preserve the first included occurrence, particularly for serial mutation
++    // order. An earlier excluded alias must not move a later mutation forward.
++    let mut ordered_fields = IndexMap::new();
++    for field in &fields {
++        if field.reachable && field.included {
++            let alias = ast::Alias(field.alias.clone());
++            if let Some(normalized_field) = normalized_fields.swap_remove(&alias) {
++                ordered_fields.insert(alias, normalized_field);
++            }
++        }
+     }
+ 
+     Ok(normalized::SelectionSet {
+-        fields: normalized_fields,
++        fields: ordered_fields,
+         type_name: type_name_response.cloned(),
+     })
+ }
+@@ -197,7 +215,7 @@ where
+         }
+         let mut selection_sets = Vec::with_capacity(fields.len());
+         if let Some(selection_set) = &canonical_field.field.selection_set {
+-            selection_sets.push(&selection_set.item.items);
++            selection_sets.push((canonical_field.included, &selection_set.item.items));
+         }
+         for field in fields.tail() {
+             if field.field.name.item != canonical_field.field.name.item {
+@@ -207,8 +225,6 @@ where
+                     field2: field.field.name.item.clone(),
+                 });
+             }
+-            // TODO deal with directives
+-            // let this_directives = normalize_directives( schema, &field.field.directives)?;
+             let this_arguments = normalize_arguments(
+                 namespaced_getter,
+                 schema,
+@@ -228,7 +244,7 @@ where
+             }
+             // the field can be merged so we collect the selection set
+             if let Some(selection_set) = &field.field.selection_set {
+-                selection_sets.push(&selection_set.item.items);
++                selection_sets.push((field.included, &selection_set.item.items));
+             }
+         }
+         let field_call = normalized::FieldCall {
+@@ -239,7 +255,7 @@ where
+             },
+             arguments,
+         };
+-        if canonical_field.reachable {
++        if fields.iter().any(|field| field.reachable && field.included) {
+             field_calls.insert(reachability.iter().copied().cloned().collect(), field_call);
+         }
+         alias_selection_sets.push((reachability, selection_sets));
+diff --git a/v3/crates/graphql/lang-graphql/src/validation/variables.rs b/v3/crates/graphql/lang-graphql/src/validation/variables.rs
+index 5e62022..4f28da2 100644
+--- a/v3/crates/graphql/lang-graphql/src/validation/variables.rs
++++ b/v3/crates/graphql/lang-graphql/src/validation/variables.rs
+@@ -159,6 +159,15 @@ impl<'q, 's, S: schema::SchemaContext> Variables<'q, 's, S> {
+                 })?;
+         let variable_definition = &variable.definition;
+         let variable_type = &variable_definition.var_type.item;
++        // A supplied value cannot make an invalid declared default valid.
++        if let Some(default_value) = &variable_definition.default_value {
++            VariableValue::Default(&default_value.item, variable_type).normalize(
++                &variable.input_schema,
++                schema,
++                namespaced_getter,
++                validate_non_null_graphql_variables,
++            )?;
++        }
+ 
+         // Ideally we would want to call are_types_compatible(location_type, variable_type) but a
+         // default value can be provided despite variable_type being nullable through a variable's
+@@ -166,8 +175,15 @@ impl<'q, 's, S: schema::SchemaContext> Variables<'q, 's, S> {
+         // for this condition first and then call 'are_types_compatible'
+         //
+         let variable_spread_allowed = if location_type.default_value().is_some()
+-            || variable_definition.default_value.is_some()
+-        {
++            || variable_definition
++                .default_value
++                .as_ref()
++                .is_some_and(|value| {
++                    !matches!(
++                        value.item,
++                        gql::ConstValue::SimpleValue(gql::SimpleValue::Null)
++                    )
++                }) {
+             are_base_types_compatible(&variable_type.base, &location_type.type_().base)
+         } else {
+             are_types_compatible(variable_type, location_type.type_())
+diff --git a/v3/crates/graphql/lang-graphql/src/validation/directives.rs b/v3/crates/graphql/lang-graphql/src/validation/directives.rs
+new file mode 100644
+index 0000000..96da810
+--- /dev/null
++++ b/v3/crates/graphql/lang-graphql/src/validation/directives.rs
+@@ -0,0 +1,99 @@
++use std::collections::HashSet;
++use std::sync::LazyLock;
++
++use super::NonNullGraphqlVariablesValidation;
++use super::error::{Error, Result};
++use super::input::source::{LocationType, ValueSource};
++use super::variables::Variables;
++use crate::ast::common as ast;
++use crate::ast::executable::Directive;
++use crate::ast::spanning::Spanning;
++use crate::mk_name;
++use crate::normalized_ast::{SimpleValue, Value};
++use crate::schema;
++
++static IF_TYPE: LazyLock<ast::Type> = LazyLock::new(|| ast::Type {
++    base: ast::BaseType::Named(ast::TypeName(mk_name!("Boolean"))),
++    nullable: false,
++});
++
++/// Validate every conditional directive, even if another condition has already
++/// excluded the selection. Other directives retain their existing handling.
++pub(super) fn included<'q, 's, S: schema::SchemaContext, NSGet: schema::NamespacedGetter<S>>(
++    namespaced_getter: &NSGet,
++    schema: &'s schema::Schema<S>,
++    variables: &Variables<'q, 's, S>,
++    directives: &[Spanning<Directive>],
++) -> Result<bool>
++where
++    's: 'q,
++{
++    let mut seen = HashSet::new();
++    let mut included = true;
++    for directive in directives {
++        let directive = &directive.item;
++        let name = &directive.name.item;
++        let skip = match name.as_str() {
++            "skip" => true,
++            "include" => false,
++            _ => continue,
++        };
++        let invalid = |reason| Error::InvalidConditionalDirective {
++            directive_name: name.clone(),
++            reason,
++        };
++        if !seen.insert(name) {
++            return Err(invalid("directive must not be repeated at this location"));
++        }
++        let arguments = directive
++            .arguments
++            .as_ref()
++            .ok_or_else(|| invalid("required Boolean! argument 'if' is missing"))?;
++        let mut condition = None;
++        for argument in &arguments.item {
++            let argument = &argument.item;
++            if argument.key.item.as_str() != "if" {
++                return Err(invalid("only argument 'if' is supported"));
++            }
++            if condition.replace(&argument.value.item).is_some() {
++                return Err(invalid("argument 'if' must not be repeated"));
++            }
++        }
++        let condition =
++            condition.ok_or_else(|| invalid("required Boolean! argument 'if' is missing"))?;
++        let value = condition.get_boolean(
++            schema,
++            namespaced_getter,
++            variables,
++            &LocationType::Argument {
++                type_: &IF_TYPE,
++                default_value: None,
++            },
++            &NonNullGraphqlVariablesValidation::Validate,
++        )?;
++        let flag = match value {
++            Value::SimpleValue(SimpleValue::Boolean(flag)) => flag,
++            Value::SimpleValue(SimpleValue::Null) => {
++                return Err(Error::UnexpectedNull {
++                    expected_type: IF_TYPE.clone(),
++                });
++            }
++            _ => return Err(invalid("argument 'if' must resolve to a Boolean")),
++        };
++        included &= if skip { !flag } else { flag };
++    }
++    Ok(included)
++}
++
++pub(super) fn reject_non_selection_location(directives: &[Spanning<Directive>]) -> Result<()> {
++    for directive in directives {
++        let name = &directive.item.name.item;
++        if matches!(name.as_str(), "skip" | "include") {
++            return Err(Error::InvalidConditionalDirective {
++                directive_name: name.clone(),
++                reason: "allowed only on fields, fragment spreads, and inline fragments",
++            });
++        }
++    }
++    Ok(())
++}
+diff --git a/v3/crates/graphql/lang-graphql/tests/conditional_directives.rs b/v3/crates/graphql/lang-graphql/tests/conditional_directives.rs
+new file mode 100644
+index 0000000..5927516
+--- /dev/null
++++ b/v3/crates/graphql/lang-graphql/tests/conditional_directives.rs
+@@ -0,0 +1,320 @@
++use std::collections::BTreeMap;
++use std::str::FromStr;
++
++use lang_graphql::ast::common::Name;
++use lang_graphql::http;
++use lang_graphql::normalized_ast;
++use lang_graphql::parser::Parser;
++use lang_graphql::schema::{self, sdl};
++use lang_graphql::validation::{self, NonNullGraphqlVariablesValidation};
++use serde_json::{Value, json};
++
++const SCHEMA: &str = r"
++    type Query {
++        phone: String
++        other: String
++        object: Obj
++        count(n: Int!): Int
++        condition(flag: Boolean): Boolean
++    }
++    type Obj { phone: String other: String }
++    type Mutation { first: Int second: Int }
++";
++
++fn paths<S: schema::SchemaContext>(
++    set: &normalized_ast::SelectionSet<'_, S>,
++    prefix: &str,
++    out: &mut Vec<String>,
++) {
++    for (alias, field) in &set.fields {
++        assert!(!field.field_calls.is_empty());
++        let path = format!("{prefix}{alias}");
++        out.push(path.clone());
++        paths(&field.selection_set, &format!("{path}."), out);
++    }
++}
++
++fn selected(
++    query: &str,
++    variables: Value,
++    operation: Option<&str>,
++) -> Result<Vec<String>, validation::Error> {
++    let schema = sdl::SDL::new(SCHEMA).unwrap().build_schema().unwrap();
++    let Value::Object(variables) = variables else {
++        panic!("test variables must be an object");
++    };
++    let request = http::Request {
++        operation_name: operation.map(|name| Name::from_str(name).unwrap()),
++        query: Parser::new(query).parse_executable_document().unwrap(),
++        variables: variables
++            .into_iter()
++            .map(|(key, value)| (Name::from_str(&key).unwrap(), value))
++            .collect::<BTreeMap<_, _>>(),
++    };
++    let normalized = validation::normalize_request(
++        &sdl::SDLNamespacedGetter(),
++        &schema,
++        &request,
++        NonNullGraphqlVariablesValidation::Validate,
++    )?;
++    let mut paths_out = Vec::new();
++    paths(&normalized.selection_set, "", &mut paths_out);
++    Ok(paths_out)
++}
++
++#[test]
++fn literal_conditions_exclude_fields_and_allow_empty_results() {
++    for (directive, expected) in [
++        ("@skip(if: true)", vec![]),
++        ("@skip(if: false)", vec!["phone"]),
++        ("@include(if: true)", vec!["phone"]),
++        ("@include(if: false)", vec![]),
++    ] {
++        assert_eq!(
++            selected(&format!("{{ phone {directive} }}"), json!({}), None).unwrap(),
++            expected,
++            "{directive}"
++        );
++    }
++    assert_eq!(
++        selected("{ object { phone @skip(if: true) } }", json!({}), None).unwrap(),
++        vec!["object"]
++    );
++    assert!(selected("{ object }", json!({}), None).is_err());
++}
++
++#[test]
++fn skip_and_include_are_conjunctive_in_either_order() {
++    for skip in [false, true] {
++        for include in [false, true] {
++            for directives in [
++                format!("@skip(if: {skip}) @include(if: {include})"),
++                format!("@include(if: {include}) @skip(if: {skip})"),
++            ] {
++                let expected = if !skip && include {
++                    vec!["phone"]
++                } else {
++                    vec![]
++                };
++                assert_eq!(
++                    selected(&format!("{{ phone {directives} }}"), json!({}), None).unwrap(),
++                    expected,
++                    "{directives}"
++                );
++            }
++        }
++    }
++}
++
++#[test]
++fn named_and_inline_fragment_conditions_propagate_to_children() {
++    let query = r"
++        query($show: Boolean!) {
++            ...Private @include(if: $show)
++            ... @skip(if: true) { other }
++            object { ... on Obj @include(if: false) { phone } other }
++        }
++        fragment Private on Query { phone object { phone } }
++    ";
++    assert_eq!(
++        selected(query, json!({"show": false}), None).unwrap(),
++        vec!["object", "object.other"]
++    );
++    assert_eq!(
++        selected(query, json!({"show": true}), None).unwrap(),
++        vec!["phone", "object", "object.phone", "object.other"]
++    );
++}
++
++#[test]
++fn repeated_fragment_spreads_respect_each_occurrence_condition() {
++    let query = r"
++        { ...Private @skip(if: true) other ...Private @include(if: true) }
++        fragment Private on Query { phone }
++    ";
++    assert_eq!(
++        selected(query, json!({}), None).unwrap(),
++        vec!["other", "phone"]
++    );
++}
++
++#[test]
++fn selected_operation_uses_its_variables_and_defaults() {
++    let query = r"
++        query Hidden($show: Boolean! = false) { phone @include(if: $show) }
++        query Visible($hide: Boolean! = false) { other @skip(if: $hide) }
++    ";
++    assert_eq!(
++        selected(query, json!({}), Some("Hidden")).unwrap(),
++        Vec::<String>::new()
++    );
++    assert_eq!(
++        selected(query, json!({}), Some("Visible")).unwrap(),
++        vec!["other"]
++    );
++    assert_eq!(
++        selected(query, json!({"show": true}), Some("Hidden")).unwrap(),
++        vec!["phone"]
++    );
++    assert!(selected(query, json!({}), None).is_err());
++    assert!(selected(query, json!({}), Some("Missing")).is_err());
++}
++
++#[test]
++fn nullable_boolean_requires_a_non_null_default_at_boolean_non_null_location() {
++    assert_eq!(
++        selected(
++            "query($show: Boolean = true) { phone @include(if: $show) }",
++            json!({}),
++            None
++        )
++        .unwrap(),
++        vec!["phone"]
++    );
++    for (query, values) in [
++        (
++            "query($show: Boolean) { phone @include(if: $show) }",
++            json!({"show": true}),
++        ),
++        (
++            "query($show: Boolean = null) { phone @include(if: $show) }",
++            json!({"show": true}),
++        ),
++        (
++            "query($show: Boolean = true) { phone @include(if: $show) }",
++            json!({"show": null}),
++        ),
++        (
++            "query($show: Boolean! = null) { phone @include(if: $show) }",
++            json!({"show": true}),
++        ),
++        (
++            "query($show: Boolean! = 1) { phone @include(if: $show) }",
++            json!({"show": true}),
++        ),
++    ] {
++        assert!(selected(query, values, None).is_err(), "{query}");
++    }
++}
++
++#[test]
++fn if_argument_reuses_boolean_variable_coercion_without_truthiness() {
++    let query = "query($show: Boolean!) { phone @include(if: $show) }";
++    for values in [
++        json!({}),
++        json!({"show": null}),
++        json!({"show": "false"}),
++        json!({"show": 0}),
++        json!({"show": []}),
++        json!({"show": {}}),
++    ] {
++        assert!(selected(query, values.clone(), None).is_err(), "{values}");
++    }
++    for query in [
++        "{ phone @skip(if: null) }",
++        "{ phone @skip(if: 1) }",
++        "{ phone @skip(if: \"true\") }",
++        "{ phone @skip(if: $missing) }",
++        "query($flag: Int!){ phone @skip(if: $flag) }",
++    ] {
++        assert!(
++            selected(query, json!({"flag": 1}), None).is_err(),
++            "{query}"
++        );
++    }
++}
++
++#[test]
++fn malformed_or_repeated_builtin_directives_fail_validation() {
++    for query in [
++        "{ phone @skip }",
++        "{ phone @skip(unless: true) }",
++        "{ phone @include(if: true, unknown: false) }",
++        "{ phone @skip(if: true, if: false) }",
++        "{ phone @skip(if: true) @skip(if: false) }",
++        "{ phone @include(if: false) @include(if: true) }",
++        "query @skip(if: true) { phone }",
++        "{ ...Private } fragment Private on Query @include(if: false) { phone }",
++    ] {
++        assert!(selected(query, json!({}), None).is_err(), "{query}");
++    }
++}
++
++#[test]
++fn excluded_selections_still_validate_fields_arguments_and_directives() {
++    for query in [
++        "{ unknown @skip(if: true) }",
++        "{ count @skip(if: true) }",
++        "{ count(n: \"bad\") @include(if: false) }",
++        "{ ... @skip(if: true) { phone @include(if: $undefined) } }",
++        "{ phone @skip(if: true) @include(if: \"bad\") }",
++        "{ ...Missing @skip(if: true) }",
++        "{ ... on Obj @skip(if: true) { phone } }",
++        "{ object @skip(if: true) { unknown } }",
++        "{ alias: phone @skip(if: true) alias: other }",
++        "{ count(n: 1) @skip(if: true) count(n: 2) }",
++    ] {
++        assert!(selected(query, json!({}), None).is_err(), "{query}");
++    }
++}
++
++#[test]
++fn skipped_fragment_cycles_are_still_rejected() {
++    let query = r"
++        { ...A @skip(if: true) }
++        fragment A on Query { ...B }
++        fragment B on Query { ...A @include(if: false) }
++    ";
++    assert!(matches!(
++        selected(query, json!({}), None),
++        Err(validation::Error::CycleDetected(_))
++    ));
++}
++
++#[test]
++fn merging_excluded_and_included_occurrences_does_not_leak_child_selections() {
++    let query = r"
++        { object @skip(if: true) { phone } object @include(if: true) { other } }
++    ";
++    assert_eq!(
++        selected(query, json!({}), None).unwrap(),
++        vec!["object", "object.other"]
++    );
++    let query = r"
++        { object @include(if: true) { phone } object @skip(if: true) { other } }
++    ";
++    assert_eq!(
++        selected(query, json!({}), None).unwrap(),
++        vec!["object", "object.phone"]
++    );
++}
++
++#[test]
++fn excluded_mutations_are_absent_before_planning_and_execution() {
++    assert_eq!(
++        selected("mutation { first @skip(if: true) second }", json!({}), None).unwrap(),
++        vec!["second"]
++    );
++    assert!(
++        selected(
++            "mutation($run: Boolean!) { first @include(if: $run) }",
++            json!({"run": false}),
++            None
++        )
++        .unwrap()
++        .is_empty()
++    );
++}
++
++#[test]
++fn mutation_order_uses_the_first_included_occurrence() {
++    assert_eq!(
++        selected(
++            "mutation { second @skip(if: true) first second }",
++            json!({}),
++            None
++        )
++        .unwrap(),
++        vec!["first", "second"]
++    );
++}
+diff --git a/v3/crates/engine/src/routes.rs b/v3/crates/engine/src/routes.rs
+--- a/v3/crates/engine/src/routes.rs
++++ b/v3/crates/engine/src/routes.rs
+@@ -1,5 +1,5 @@
+ mod graphql;
+-pub use graphql::{handle_explain_request, handle_request, handle_websocket_request};
++pub use graphql::{handle_request, handle_websocket_request};
+ mod jsonapi;
+ pub use jsonapi::create_json_api_router;
+
+@@ -18,7 +18,7 @@
+
+ use crate::{
+     EngineState, StartupError, authentication_middleware, build_cors_layer,
+-    explain_request_tracing_middleware, graphql_request_tracing_middleware,
++    graphql_request_tracing_middleware,
+     middleware::pre_route_request_tracing_middleware, plugins_middleware,
+ };
+
+@@ -59,25 +59,6 @@
+         .layer(TraceLayer::new_for_http())
+         .with_state(state.clone());
+
+-    let explain_route = Router::new()
+-        .route("/v1/explain", post(handle_explain_request))
+-        .layer(axum::middleware::from_fn_with_state(
+-            graphql_frontend::build_state_with_middleware_error_converter(()),
+-            hasura_authn_core::resolve_session,
+-        ))
+-        .layer(axum::middleware::from_fn_with_state(
+-            graphql_frontend::build_state_with_middleware_error_converter(state.clone()),
+-            authentication_middleware,
+-        ))
+-        .layer(axum::middleware::from_fn(
+-            explain_request_tracing_middleware,
+-        ))
+-        // *PLEASE DO NOT ADD ANY MIDDLEWARE
+-        // BEFORE THE `explain_request_tracing_middleware`*
+-        // Refer to it for more details.
+-        .layer(TraceLayer::new_for_http())
+-        .with_state(state.clone());
+-
+     let health_route = Router::new().route("/health", get(handle_health));
+
+     let pre_route_router = Router::new()
+@@ -96,8 +77,8 @@
+         .merge(graphql_route)
+         // The '/graphql' route for websocket
+         .merge(graphql_ws_route)
+-        // The '/v1/explain' route
+-        .merge(explain_route)
++        // HTTP explain bypasses response hooks; keep it unregistered.
++        // The internal planner remains available to engine internals.
+         // The '/health' route
+         .merge(health_route)
+         // The '/*path' route
+
+diff --git a/v3/crates/graphql/lang-graphql/src/http.rs b/v3/crates/graphql/lang-graphql/src/http.rs
+--- a/v3/crates/graphql/lang-graphql/src/http.rs
++++ b/v3/crates/graphql/lang-graphql/src/http.rs
+@@ -89,6 +89,45 @@
+     pub errors: Option<NonEmpty<GraphQLError>>,
+ }
+
++/// Validate a lifecycle hook replacement against this engine's GraphQL envelope.
++/// A bare null or malformed error is never a successful replacement response.
++pub fn is_valid_response_value(value: &serde_json::Value) -> bool {
++    let Some(envelope) = value.as_object() else {
++        return false;
++    };
++    if envelope.keys().any(|key| key != "data" && key != "errors") {
++        return false;
++    }
++    let has_data = match envelope.get("data") {
++        Some(serde_json::Value::Object(_)) => true,
++        Some(serde_json::Value::Null) | None => false,
++        _ => return false,
++    };
++    match envelope.get("errors") {
++        None => has_data,
++        Some(serde_json::Value::Array(errors)) if !errors.is_empty() => {
++            errors.iter().all(|error| {
++                let Some(error) = error.as_object() else {
++                    return false;
++                };
++                error.keys().all(|key| {
++                    key == "message" || key == "path" || key == "extensions"
++                }) && error.get("message").and_then(serde_json::Value::as_str)
++                    .is_some_and(|message| !message.is_empty())
++                    && error.get("path").is_none_or(|path| {
++                        path.as_array().is_some_and(|segments| {
++                            segments.iter().all(|segment| {
++                                segment.is_string() || segment.as_u64().is_some()
++                            })
++                        })
++                    })
++                    && error.get("extensions").is_none_or(serde_json::Value::is_object)
++            })
++        }
++        _ => false,
++    }
++}
++
+ impl Response {
+     pub fn ok(data: IndexMap<ast::Alias, serde_json::Value>) -> Self {
+         Self {
+@@ -214,6 +253,43 @@
+     use serde_json;
+
+     #[test]
++    fn test_plugin_response_value_accepts_graphql_envelopes() {
++        for value in [
++            serde_json::json!({"data": {}}),
++            serde_json::json!({"data": {"records": [{"phone": "****5678"}]}}),
++            serde_json::json!({"data": null, "errors": [{"message": "PermissionDenied"}]}),
++            serde_json::json!({"errors": [{"message": "InvalidArgument"}]}),
++            serde_json::json!({"data": {"records": null}, "errors": [{
++                "message": "denied", "path": ["records", 0], "extensions": {"details": null}
++            }]}),
++        ] {
++            assert!(super::is_valid_response_value(&value));
++        }
++    }
++
++    #[test]
++    fn test_plugin_response_value_rejects_malformed_replacements() {
++        for value in [
++            serde_json::json!(null),
++            serde_json::json!("synthetic private phone 0912345678"),
++            serde_json::json!({}),
++            serde_json::json!({"data": null}),
++            serde_json::json!({"data": []}),
++            serde_json::json!({"data": {}, "private": "0912345678"}),
++            serde_json::json!({"data": null, "errors": []}),
++            serde_json::json!({"data": null, "errors": "0912345678"}),
++            serde_json::json!({"errors": [null]}),
++            serde_json::json!({"errors": [{"message": ""}]}),
++            serde_json::json!({"errors": [{"message": 123}]}),
++            serde_json::json!({"errors": [{"message": "denied", "private": "0912345678"}]}),
++            serde_json::json!({"errors": [{"message": "denied", "path": [-1]}]}),
++            serde_json::json!({"errors": [{"message": "denied", "extensions": "0912345678"}]}),
++        ] {
++            assert!(!super::is_valid_response_value(&value));
++        }
++    }
++
++    #[test]
+     fn test_path_serializing() {
+         let path = vec![
+             PathSegment::field(Name::new("one").unwrap()),
+diff --git a/v3/crates/plugins/pre-response-plugin/src/execute/synchronous.rs b/v3/crates/plugins/pre-response-plugin/src/execute/synchronous.rs
+--- a/v3/crates/plugins/pre-response-plugin/src/execute/synchronous.rs
++++ b/v3/crates/plugins/pre-response-plugin/src/execute/synchronous.rs
+@@ -23,10 +23,10 @@
+ impl ErrorResponse {
+     pub fn into_graphql_error(self, plugin_name: &str) -> lang_graphql::http::GraphQLError {
+         match self {
+-            Self::UserError(error) => lang_graphql::http::GraphQLError {
++            Self::UserError(_error) => lang_graphql::http::GraphQLError {
+                 message: format!("User error in pre-response plugin: {plugin_name}"),
+                 path: None,
+-                extensions: Some(lang_graphql::http::Extensions { details: error }),
++                extensions: None,
+                 is_internal: false,
+             },
+             Self::InternalError(_error) => lang_graphql::http::GraphQLError {
+@@ -119,7 +119,7 @@
+                 response = Cow::Owned(new_response);
+             }
+             RawPreResponsePluginResponse::ReturnError { plugin_name, error } => {
+-                if plugin_config.config.on_plugin_failure == OnPluginFailure::Continue {
++                if plugin_config.config.on_plugin_failure == OnPluginFailure::Fail {
+                     return Ok(PreResponsePluginResponse::ReturnError { plugin_name, error });
+                 }
+             }
+@@ -164,6 +164,12 @@
+         StatusCode::NO_CONTENT => Ok(RawPreResponsePluginResponse::Continue),
+         StatusCode::OK => {
+             let body = response.json().await.map_err(Error::ReqwestError)?;
++            if !lang_graphql::http::is_valid_response_value(&body) {
++                return Ok(RawPreResponsePluginResponse::ReturnError {
++                    plugin_name: config.name.clone(),
++                    error: ErrorResponse::InternalError(None),
++                });
++            }
+             Ok(RawPreResponsePluginResponse::ContinueWithResponse(body))
+         }
+         StatusCode::BAD_REQUEST => {
+diff --git a/v3/crates/graphql/graphql-ws/src/protocol/subscribe.rs b/v3/crates/graphql/graphql-ws/src/protocol/subscribe.rs
+--- a/v3/crates/graphql/graphql-ws/src/protocol/subscribe.rs
++++ b/v3/crates/graphql/graphql-ws/src/protocol/subscribe.rs
+@@ -121,12 +121,10 @@
+                                             .await;
+                                     }
+                                     pre_parse_plugin::PreParsePluginResponse::Return(bytes) => {
+-                                        // Send the plugin response to the client
+-                                        connection
+-                                            .send(ws::Message::Raw(
+-                                                axum::extract::ws::Message::Binary(bytes),
+-                                            ))
+-                                            .await;
++                                        send_custom_graphql_response(
++                                            operation_id.clone(), bytes, &connection, true,
++                                        )
++                                        .await;
+                                     }
+                                     pre_parse_plugin::PreParsePluginResponse::ReturnError {
+                                         plugin_name,
+@@ -583,6 +581,56 @@
+         .await;
+ }
+
++/// Frame lifecycle hook replacements as protocol messages, never raw binary JSON.
++/// Error-only replacements terminate the operation; malformed bodies become safe errors.
++async fn send_custom_graphql_response<M: WebSocketMetrics>(
++    operation_id: OperationId,
++    bytes: Vec<u8>,
++    connection: &ws::Connection<M>,
++    complete_after_response: bool,
++) -> bool {
++    let response = serde_json::from_slice::<serde_json::Value>(&bytes)
++        .ok()
++        .filter(lang_graphql::http::is_valid_response_value);
++    let Some(response) = response else {
++        send_graphql_errors(
++            operation_id,
++            NonEmpty::new(lang_graphql::http::GraphQLError {
++                message: "Invalid GraphQL response from lifecycle plugin".to_owned(),
++                path: None,
++                extensions: None,
++                is_internal: true,
++            }),
++            connection,
++        )
++        .await;
++        return true;
++    };
++    let is_error = response.get("data").is_none_or(serde_json::Value::is_null);
++    let frame = if is_error {
++        serde_json::json!({
++            "id": operation_id,
++            "type": "error",
++            "payload": response["errors"],
++        })
++    } else {
++        serde_json::json!({
++            "id": operation_id,
++            "type": "next",
++            "payload": response,
++        })
++    };
++    connection
++        .send(ws::Message::Raw(axum::extract::ws::Message::Text(
++            frame.to_string(),
++        )))
++        .await;
++    if complete_after_response && !is_error {
++        send_complete(operation_id, connection).await;
++    }
++    is_error
++}
++
+ /// A helper enum to represent a GraphQL response.
+ enum GraphQLResponse {
+     Ok(lang_graphql::http::Response),
+@@ -676,9 +724,7 @@
+             }
+         }
+         GraphQLResponseOrCustomResponse::CustomResponse(bytes) => {
+-            connection
+-                .send(ws::Message::Raw(axum::extract::ws::Message::Binary(bytes)))
+-                .await;
++            send_custom_graphql_response(operation_id, bytes, connection, true).await;
+         }
+     }
+ }
+@@ -738,9 +784,8 @@
+                 }
+             }
+             GraphQLResponseOrCustomResponse::CustomResponse(bytes) => {
+-                connection
+-                    .send(ws::Message::Raw(axum::extract::ws::Message::Binary(bytes)))
+-                    .await;
++                stop_subscription =
++                    send_custom_graphql_response(operation_id, bytes, connection, false).await;
+             }
+         }
+     }

@@ -1,0 +1,121 @@
+name: Hohsiang Engine build and Docker Hub release
+
+on:
+  push:
+    branches: [master]
+    paths: ['v3/**', 'packaging/hohsiang-engine/**', '.github/workflows/hohsiang-engine.yml']
+  pull_request:
+    branches: [master]
+    paths: ['v3/**', 'packaging/hohsiang-engine/**', '.github/workflows/hohsiang-engine.yml']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the tested image to devhohing/hasura-engine
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hohsiang-engine-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Build and test checked-out runtime
+        run: |
+          set -euo pipefail
+          bash packaging/hohsiang-engine/scripts/build-engine-runtime.sh "$RUNNER_TEMP/engine-runtime"
+          python3 packaging/hohsiang-engine/scripts/test-engine-directives.py --runtime-info "$RUNNER_TEMP/engine-runtime/engine-runtime.json" --output-dir "$RUNNER_TEMP/engine-runtime/tests" --node node
+          python3 - "$RUNNER_TEMP/engine-runtime" <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          receipt = json.loads((root / 'tests/receipt.json').read_text())
+          faults = json.loads((root / 'tests/hook-fault-witnesses.json').read_text())
+          assert receipt['complete'] and receipt['passed'] == 140 and receipt['failed'] == 0
+          assert faults['complete'] and faults['witnessCount'] == 16 and faults['positiveControlHelpersReturned'] == 18
+          PY
+      - name: Verify runtime dependency inventory and notices
+        run: |
+          set -euo pipefail
+          runtime="$(cat "$RUNNER_TEMP/engine-runtime/engine-runtime.iid")"
+          docker run --rm --network none --read-only --entrypoint /usr/bin/dpkg-query "$runtime" -W '-f=${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' > "$RUNNER_TEMP/engine-runtime/debian-packages.tsv"
+          diff -u packaging/hohsiang-engine/compliance/debian-packages.tsv "$RUNNER_TEMP/engine-runtime/debian-packages.tsv"
+          docker run --rm --network none --read-only --entrypoint /bin/sh "$runtime" -c 'for f in LICENSE rust-dependencies.tsv rust-license-texts.txt debian-packages.tsv debian-copyright.txt; do test -s "/usr/local/share/engine-licenses/$f" || exit 1; done'
+      - name: Sign in to Docker Hub
+        if: >-
+          github.repository == 'hohsiang-lab/graphql-engine' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/master') ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish))
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+      - name: Publish the tested image and verify digest pull
+        if: >-
+          github.repository == 'hohsiang-lab/graphql-engine' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/master') ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish))
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = hohsiang-lab/graphql-engine
+          dir="$RUNNER_TEMP/engine-runtime"
+          runtime="$(cat "$dir/engine-runtime.iid")"
+          python3 - "$dir/engine-runtime.json" "$GITHUB_SHA" <<'PY'
+          import json, pathlib, sys
+          receipt = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          assert receipt['sourceRevision'] == sys.argv[2] and not receipt['sourceCheckoutDirty']
+          PY
+          repository=devhohing/hasura-engine
+          target="$repository:sha-$GITHUB_SHA"
+          docker tag "$runtime" "$target"
+          docker push "$target" | tee "$dir/push.log"
+          digest="$(sed -nE 's/^.*digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p' "$dir/push.log")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          ref="$repository@$digest"
+          docker pull --platform linux/amd64 "$ref"
+          test "$(docker image inspect --format '{{.Id}}' "$ref")" = "$runtime"
+          latest=false
+          if [[ "$GITHUB_REF" == refs/heads/master ]]; then
+            current_master="$(git ls-remote origin refs/heads/master | cut -f1)"
+            if [[ "$current_master" == "$GITHUB_SHA" ]]; then
+              docker tag "$runtime" "$repository:latest"
+              docker push "$repository:latest" | tee "$dir/push-latest.log"
+              latest=true
+            fi
+          fi
+          python3 - "$dir/engine-runtime.json" "$ref" "$target" "$latest" <<'PY'
+          import json, pathlib, sys
+          path = pathlib.Path(sys.argv[1])
+          receipt = json.loads(path.read_text())
+          receipt.update(registryImage=sys.argv[2], registryTag=sys.argv[3], publicationVerified=True, latestPublished=sys.argv[4] == 'true')
+          path.write_text(json.dumps(receipt, indent=2) + '\n')
+          PY
+          printf '### Published engine\n\n- `%s`\n- `%s`\n- Updated `latest`: `%s`\n' "$target" "$ref" "$latest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: engine-validation-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/engine-runtime/engine-runtime.json
+            ${{ runner.temp }}/engine-runtime/tests/receipt.json
+            ${{ runner.temp }}/engine-runtime/tests/hook-fault-witnesses.json
+            ${{ runner.temp }}/engine-runtime/tests/engine.log
+            ${{ runner.temp }}/engine-runtime/debian-packages.tsv
+            ${{ runner.temp }}/engine-runtime/push*.log
+          if-no-files-found: warn

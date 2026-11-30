@@ -6,6 +6,11 @@ pub type Result<T> = core::result::Result<T, Error>;
 
 #[derive(Error, Debug, Clone)]
 pub enum Error {
+    #[error("invalid @{directive_name}: {reason}")]
+    InvalidConditionalDirective {
+        directive_name: ast::Name,
+        reason: &'static str,
+    },
     #[error("fragment cycle detected through: {0:?}")]
     CycleDetected(Vec<ast::Name>),
     // TODO, this error isn't thrown yet
