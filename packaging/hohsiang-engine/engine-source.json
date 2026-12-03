@@ -11,8 +11,8 @@
     "sha256": "6d5b4cee0d0cfb722b4760dea7f4978f1130bc39c3bd10b3d22a1ecb3e9d2a3e"
   },
   "rustVersion": "1.94.1",
-  "builderImage": "docker.io/library/rust:1.94.1-bookworm@sha256:4ec71e955e6c08aeb238885083222ddff79d82eb87654a96c76e38e94da1a53b",
-  "runtimeImage": "docker.io/library/debian:bookworm-slim@sha256:c67e92c8099ba22853ab4cfda7cfb494d253d6012ca82dee98ba8976772af018",
+  "builderImage": "docker.io/library/rust:1.94.1-bookworm@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55",
+  "runtimeImage": "docker.io/library/debian:bookworm-20261104-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc",
   "aptSnapshot": "20261119T000000Z",
   "buildEpoch": 0,
   "releaseVersion": "ngo1171-e2fe50dc-6d5b4cee",
