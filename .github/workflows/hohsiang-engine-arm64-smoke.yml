@@ -1,0 +1,69 @@
+name: Hohsiang Engine native ARM64 smoke (no publish)
+
+on:
+  pull_request:
+    branches: [master]
+    paths: ['v3/**', 'packaging/hohsiang-engine/**', '.github/workflows/hohsiang-engine-arm64-smoke.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  engine-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Build and exercise the checked-out ARM64 runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s)/$(uname -m)" = Linux/aarch64
+          case "$(docker info --format '{{.Architecture}}')" in aarch64|arm64) ;; *) exit 1 ;; esac
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          dir="$RUNNER_TEMP/engine-arm64"
+          mkdir -p "$dir"
+          df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+          free -h
+          pkg=packaging/hohsiang-engine
+          time docker build --platform linux/arm64 --target engine-runtime \
+            --build-arg "SOURCE_REVISION=$GITHUB_SHA" --build-arg SOURCE_DIRTY=false \
+            --iidfile "$dir/engine-runtime.iid" -f "$pkg/Dockerfile" .
+          runtime="$(cat "$dir/engine-runtime.iid")"
+          [[ "$runtime" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$runtime")" = linux/arm64
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$runtime")" = "$GITHUB_SHA"
+          test "$(docker image inspect --format '{{index .Config.Labels "io.hohsiang.engine.source-dirty"}}' "$runtime")" = false
+          run=(docker run --rm --network none --read-only)
+          version="$("${run[@]}" "$runtime" --version)"
+          test "$version" = "$(jq -er .expectedVersion "$pkg/engine-source.json")"
+          binary="$("${run[@]}" --entrypoint /usr/bin/sha256sum "$runtime" /usr/local/bin/engine)"
+          binary="${binary%% *}"
+          [[ "$binary" =~ ^[0-9a-f]{64}$ ]]
+          embedded="$("${run[@]}" --entrypoint /usr/bin/cat "$runtime" /usr/local/share/ngo1171-engine/engine.sha256)"
+          test "${embedded%% *}" = "$binary"
+          "${run[@]}" --entrypoint /usr/bin/cat "$runtime" /usr/local/share/ngo1171-engine/engine-source.json > "$dir/baked-engine-source.json"
+          cmp "$pkg/engine-source.json" "$dir/baked-engine-source.json"
+          manifest="$(sha256sum "$dir/baked-engine-source.json")"
+          jq -n --slurpfile source "$dir/baked-engine-source.json" --arg image "$runtime" --arg version "$version" \
+            --arg revision "$GITHUB_SHA" --arg sha "$binary" --arg manifest "${manifest%% *}" \
+            '{source:$source[0],engineImage:$image,engineVersion:$version,sourceRevision:$revision,engineBinarySha256:$sha,sourceManifestSha256:$manifest,sourceCheckoutDirty:false,platform:"linux/arm64",releaseReady:false}' \
+            > "$dir/engine-runtime.json"
+          "${run[@]}" --entrypoint /usr/bin/dpkg-query "$runtime" -W '-f=${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' > "$dir/debian-packages.tsv"
+          python3 "$pkg/scripts/test-engine-directives.py" --runtime-info "$dir/engine-runtime.json" --output-dir "$dir/tests" --node node
+          jq -e '.complete and .passed == 140 and .failed == 0' "$dir/tests/receipt.json"
+          jq -e '.complete and .witnessCount == 16 and .positiveControlHelpersReturned == 18' "$dir/tests/hook-fault-witnesses.json"
+          df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: engine-native-arm64-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/engine-arm64/
+          if-no-files-found: warn
