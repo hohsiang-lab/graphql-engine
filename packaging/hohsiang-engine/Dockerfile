@@ -1,5 +1,5 @@
 # Build the patched v3 source in this checkout. Original pins are in engine-source.json.
-FROM docker.io/library/rust:1.94.1-bookworm@sha256:4ec71e955e6c08aeb238885083222ddff79d82eb87654a96c76e38e94da1a53b AS engine-builder
+FROM docker.io/library/rust:1.94.1-bookworm@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55 AS engine-builder
 ENV DEBIAN_FRONTEND=noninteractive \
     RUSTUP_TOOLCHAIN=1.94.1 \
     CARGO_BUILD_JOBS=2 \
@@ -43,7 +43,7 @@ RUN printf '%s\n' \
     && install -D -m 0555 target/release/engine /out/engine \
     && sha256sum /out/engine > /out/engine.sha256
 
-FROM docker.io/library/debian:bookworm-slim@sha256:c67e92c8099ba22853ab4cfda7cfb494d253d6012ca82dee98ba8976772af018 AS engine-runtime
+FROM docker.io/library/debian:bookworm-20261104-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS engine-runtime
 ENV DEBIAN_FRONTEND=noninteractive
 COPY --from=engine-builder /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/debian.sources
 COPY --from=engine-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
