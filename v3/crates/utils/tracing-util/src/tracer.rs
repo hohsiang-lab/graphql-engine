@@ -328,6 +328,16 @@ impl Tracer {
             propagator.extract(&HeaderExtractor(parent_headers))
         });
 
+        let name = name.into();
+        let parent_context = if *crate::invoice::ONLY
+            && name == "/graphql"
+            && !parent_context.span().span_context().is_valid()
+            && !crate::invoice::has_context(parent_headers)
+        {
+            parent_context.with_value(crate::invoice::LocalRoot)
+        } else {
+            parent_context
+        };
         self.in_span_async(name, display_name, visibility, f)
             .with_context(parent_context)
             .await

@@ -644,6 +644,106 @@ fn construct_request(
         .into_inner()
 }
 
+pub(crate) struct InvoiceJoin;
+
+fn record_invoice<T>(response: Option<(u16, &'static str)>, result: &Result<T, Error>) {
+    use tracing_util::{AttributeVisibility::Default, set_attribute_on_active_span as record};
+    let media = if let Some((code, media)) = response {
+        if !(100..=599).contains(&code) {
+            return;
+        }
+        record(Default, "http.response.status_code", i64::from(code));
+        media
+    } else {
+        "none"
+    };
+    let class = invoice_class(result);
+    record(Default, "error.type", format!("invoice.{media}.{class}"));
+}
+
+fn invoice_class<T>(result: &Result<T, Error>) -> &'static str {
+    match result {
+        Ok(_) => "ok",
+        Err(Error::Connector(_)) => "ndc_error",
+        Err(Error::InvalidConnector(_)) => "invalid_error",
+        Err(Error::ResponseTooLarge(_)) => "limit",
+        Err(Error::Serde(e)) => json_class(e),
+        Err(Error::Reqwest(e)) if e.is_timeout() || e.is_connect() || e.is_body() => "transport",
+        Err(Error::Reqwest(e)) if e.is_decode() => std::error::Error::source(e)
+            .and_then(|source| source.downcast_ref::<serde_json::Error>())
+            .map_or("unknown", json_class),
+        Err(Error::Reqwest(e)) if e.is_request() => "transport",
+        Err(_) => "unknown",
+    }
+}
+
+fn json_class(e: &serde_json::Error) -> &'static str {
+    match e.classify() {
+        serde_json::error::Category::Data => "schema",
+        serde_json::error::Category::Syntax | serde_json::error::Category::Eof => "json",
+        serde_json::error::Category::Io => "transport",
+    }
+}
+
+fn media(headers: &HeaderMap) -> &'static str {
+    let mut values = headers.get_all(http::header::CONTENT_TYPE).iter();
+    match (values.next(), values.next()) {
+        (None, _) => "missing",
+        (Some(value), None) => match single_media_type(value.as_bytes()) {
+            Some(s) if s.eq_ignore_ascii_case(b"application/json") => "json",
+            Some(_) => "other",
+            None => "unknown",
+        },
+        _ => "unknown",
+    }
+}
+
+// Validate the entire field: commas are legal inside quoted parameters only.
+fn single_media_type(value: &[u8]) -> Option<&[u8]> {
+    fn token(input: &mut &[u8]) -> Option<()> {
+        let start = input.len();
+        while let Some((byte, rest)) = input.split_first()
+            && (byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(byte))
+        {
+            *input = rest;
+        }
+        (input.len() < start).then_some(())
+    }
+    let value = value.trim_ascii();
+    let mut rest = value;
+    token(&mut rest)?;
+    rest = rest.strip_prefix(b"/")?;
+    token(&mut rest)?;
+    let kind = &value[..value.len() - rest.len()];
+    while !rest.is_empty() {
+        rest = rest
+            .trim_ascii_start()
+            .strip_prefix(b";")?
+            .trim_ascii_start();
+        // RFC 9110 §5.6.6 permits empty parameter slots.
+        if rest.is_empty() || rest.starts_with(b";") {
+            continue;
+        }
+        token(&mut rest)?;
+        rest = rest.strip_prefix(b"=")?;
+        if let Some(quoted) = rest.strip_prefix(b"\"") {
+            let mut bytes = quoted.iter();
+            rest = loop {
+                match bytes.next()? {
+                    b'"' => break bytes.as_slice(),
+                    b'\\' => {
+                        bytes.next()?;
+                    }
+                    _ => (),
+                }
+            };
+        } else {
+            token(&mut rest)?;
+        }
+    }
+    Some(kind)
+}
+
 /// Execute a request and deserialize the JSON response
 async fn execute_request<TResponse, TResponseError, F>(
     request: reqwest::RequestBuilder,
@@ -657,6 +757,9 @@ where
 {
     let tracer = tracing_util::global_tracer();
 
+    let mut invoice = tracing_util::Context::current()
+        .get::<InvoiceJoin>()
+        .is_some();
     let response = tracer
         .in_span_async(
             "send_request",
@@ -665,17 +768,23 @@ where
             || {
                 Box::pin(async {
                     // We inject the trace headers here so they are a child of this span.
-                    request
-                        .headers(tracing_util::get_trace_headers())
-                        .send()
-                        .await
-                        .map_err(Error::from)
+                    let headers = tracing_util::get_trace_headers();
+                    invoice = invoice
+                        && headers.contains_key("traceparent")
+                        && tracing_util::get_active_span(|s| {
+                            s.is_recording() && s.span_context().is_sampled()
+                        });
+                    request.headers(headers).send().await.map_err(Error::from)
                 })
             },
         )
-        .await?;
-
-    tracer
+        .await;
+    if invoice && response.is_err() {
+        record_invoice(None, &response);
+    }
+    let response = response?;
+    let receipt = invoice.then(|| (response.status().as_u16(), media(response.headers())));
+    let result = tracer
         .in_span_async(
             "deserialize_response",
             "Deserialize response",
@@ -697,7 +806,11 @@ where
                 })
             },
         )
-        .await
+        .await;
+    if invoice {
+        record_invoice(receipt, &result);
+    }
+    result
 }
 
 /// Build an error from the response status and content
@@ -776,6 +889,24 @@ async fn handle_response_by_chunks_with_size_limit<T: for<'de> serde::Deserializ
 #[cfg(test)]
 mod tests {
     use super::append_path;
+
+    #[tokio::test]
+    async fn invoice_timeout_before_response() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let request = reqwest::Client::new()
+            .post(format!("http://{}/query", listener.local_addr().unwrap()))
+            .timeout(std::time::Duration::from_millis(250));
+        let result = super::execute_request::<ndc_models::QueryResponse, _, _>(
+            request,
+            None,
+            super::NdcErrorResponse::V02,
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(super::Error::Reqwest(e)) if e.is_timeout() && e.status().is_none())
+        );
+        assert_eq!(super::invoice_class(&result), "transport");
+    }
 
     #[test]
     fn test_append_path() {

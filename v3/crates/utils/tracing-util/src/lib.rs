@@ -1,4 +1,5 @@
 mod http;
+pub mod invoice;
 mod request;
 mod setup;
 mod traceable;

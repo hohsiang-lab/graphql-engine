@@ -68,7 +68,7 @@ use metadata_resolve::{Qualified, QualifiedTypeName, QualifiedTypeReference};
 use open_dds::types::CustomTypeName;
 use serde_json as json;
 use std::collections::{BTreeMap, HashMap};
-use tracing_util::SpanVisibility;
+use tracing_util::{Context, FutureExt, SpanVisibility};
 
 use plan_types::{ProcessResponseAs, RemoteJoinObjectFieldMapping};
 
@@ -163,7 +163,7 @@ pub async fn execute_join_locations(
                 "Execute remote query for join",
                 SpanVisibility::Internal,
                 || {
-                    Box::pin(execute_ndc_query(
+                    let query = execute_ndc_query(
                         http_context,
                         plugins,
                         session,
@@ -173,7 +173,14 @@ pub async fn execute_join_locations(
                         execution_span_attribute,
                         remote_alias.clone(),
                         project_id,
-                    ))
+                    );
+                    // Select the resolved command, never a caller-controlled alias or POST ordinal.
+                    if is_invoice_join(&join_node, &ndc_query, plugins) {
+                        let cx = Context::current_with_value(crate::ndc::client::InvoiceJoin);
+                        Box::pin(query.with_context(cx))
+                    } else {
+                        Box::pin(query)
+                    }
                 },
             )
             .await?
@@ -216,6 +223,31 @@ pub async fn execute_join_locations(
         )?;
     }
     Ok(())
+}
+
+fn is_invoice_join(
+    join: &plan_types::RemoteJoin,
+    query: &crate::ndc::NdcQueryRequest,
+    plugins: &LifecyclePluginConfigs,
+) -> bool {
+    let ProcessResponseAs::CommandResponse { command_name, .. } = &join.process_response_as else {
+        return false;
+    };
+    let crate::ndc::NdcQueryRequest::V02(req) = query else {
+        return false;
+    };
+    let connector = &join.target_data_connector;
+    tracing_util::invoice::local_root()
+        && !tracing_util::invoice::has_context(&connector.headers.0)
+        && !plugins
+            .pre_ndc_request_plugins
+            .contains_key(&connector.name)
+        && connector.name.subgraph.to_string() == "app"
+        && connector.name.name.to_string() == "meteroid"
+        && command_name.subgraph == connector.name.subgraph
+        && command_name.name.to_string() == "GetMeteroidInvoice"
+        && req.collection.as_str() == "get_invoice"
+        && req.variables.as_ref().is_some_and(|sets| sets.len() == 1)
 }
 
 fn map_remote_join_variable_value_to_target_connector(
