@@ -28,7 +28,21 @@ def metadata(url):
     doc = fixture["metadata"](url)
     graph = doc["subgraphs"][0]
     graph["name"] = "app"
-    objects = graph["objects"] = [o for o in graph["objects"] if o["kind"] != "LifecyclePluginHook"]
+    objects = graph["objects"] = [
+        o for o in graph["objects"]
+        if o["kind"] != "LifecyclePluginHook" or o["definition"]["pre"] == "response"
+    ]
+    (hook,) = [o for o in objects if o["kind"] == "LifecyclePluginHook"]
+    other = hook["definition"]
+    other["url"]["value"] = url + "/other"
+    other["name"] = "fixture_canary"
+    final = copy.deepcopy(hook)
+    final["definition"].update(name="phone-policy-final", url={"value": url + "/final"})
+    final["definition"]["config"]["request"]["headers"]["additional"] = {
+        "TraceParent": {"value": "00-" + "a" * 32 + "-" + "b" * 16 + "-01"},
+        "Baggage": {"value": "test=fixture_canary"},
+    }
+    objects.append(final)
     link = copy.deepcopy(objects[0])
     link["definition"]["name"] = "meteroid"
     schema = link["definition"]["schema"]["schema"]
@@ -90,6 +104,7 @@ def metadata(url):
 
 
 spans, calls, wire, batches = [], [], [], []
+finals = []
 fail = threading.Event()
 failed = threading.Event()
 
@@ -116,6 +131,12 @@ class Connector(BaseHTTPRequestHandler):
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path in ("/final", "/other"):
+            if self.path == "/final":
+                finals.append((self.headers["traceparent"], self.headers.get("baggage")))
+            self.send_response(204)
+            self.end_headers()
+            return
         calls.append(req["collection"])
         status, media = 200, "application/json; charset=utf-8"
         if req["collection"] == "records":
@@ -264,6 +285,7 @@ def run(tmp, ndc, collector, enabled):
             assert len(posts) == 2 * (len(cases) + 3) and not any(
                 a.key == "error.type" for s in posts for a in s.attributes
             )
+            assert finals and all(b == "test=fixture_canary" for _, b in finals)
             return outputs
         assert not any(b"fixture_canary" in b for b in batches)
         assert len(posts) == 2 * (len(expected) + 1), len(posts)
@@ -286,6 +308,13 @@ def run(tmp, ndc, collector, enabled):
                 s = index[s.trace_id, s.parent_span_id]
             assert s.name == "/graphql"
         assert not expected
+        assert len(finals) == len(cases) + 3
+        parents = [s for s in spans if s.name == "execute_sync_pre_response_plugin"]
+        assert len(parents) == len(cases) + 2, len(parents)
+        assert len({s.trace_id for s in parents}) == len(parents)
+        for parent in parents:
+            assert index[parent.trace_id, parent.parent_span_id].name == "/graphql"
+            assert finals.count((f"00-{parent.trace_id.hex()}-{parent.span_id.hex()}-01", None)) == 1
         fail.set()
         assert query() == outputs[0] and failed.wait(10)
         assert query() == outputs[0]
@@ -316,7 +345,7 @@ if __name__ == "__main__":
     for enabled in (False, True):
         collector = grpc.server(ThreadPoolExecutor(2))
         rpc.add_TraceServiceServicer_to_server(Collector(), collector)
-        for items in (calls, wire, spans, batches):
+        for items in (calls, wire, spans, batches, finals):
             items.clear()
         with (
             tempfile.TemporaryDirectory() as tmp,
