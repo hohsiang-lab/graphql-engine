@@ -6350,6 +6350,7 @@ dependencies = [
  "opentelemetry-stdout",
  "opentelemetry-zipkin",
  "opentelemetry_sdk",
+ "reqwest",
  "tracing-subscriber",
 ]
 
