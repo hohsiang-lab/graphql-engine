@@ -84,10 +84,23 @@ pub fn initialize_tracing(
         .with_endpoint(endpoint.unwrap_or(OTEL_EXPORTER_OTLP_ENDPOINT_DEFAULT))
         .build()?;
 
-    let mut tracer_provider_builder = SdkTracerProvider::builder()
+    let builder = SdkTracerProvider::builder().with_resource(resource);
+    if *crate::invoice::ONLY {
+        anyhow::ensure!(
+            matches!(enable_stdout_export, ExportTracesStdout::Disable),
+            "invoice diagnostics require stdout tracing off"
+        );
+        let batch = opentelemetry_sdk::trace::BatchSpanProcessor::builder(otlp_exporter).build();
+        global::set_tracer_provider(
+            builder
+                .with_span_processor(crate::invoice::Only(batch))
+                .build(),
+        );
+        return Ok(());
+    }
+    let mut tracer_provider_builder = builder
         .with_batch_exporter(otlp_exporter)
-        .with_span_processor(BaggageSpanProcessor())
-        .with_resource(resource);
+        .with_span_processor(BaggageSpanProcessor());
 
     if let ExportTracesStdout::Enable = enable_stdout_export {
         let stdout_exporter = opentelemetry_stdout::SpanExporter::default();

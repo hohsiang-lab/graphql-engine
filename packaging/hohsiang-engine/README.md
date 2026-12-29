@@ -5,6 +5,33 @@ source and publishes it as `devhohing/hasura-engine` for Linux/AMD64.
 The release Dockerfile preserves the original Rust, base-image, Cargo lock,
 and Debian snapshot pins.
 
+## Invoice join diagnostics (off by default)
+
+`HOHSIANG_INVOICE_DIAGNOSTICS_ONLY=true` **replaces** ordinary trace export for
+this process. Use only in a separately approved isolated window, with an
+explicit trusted OTLP endpoint, fixed service name and stdout tracing off.
+Ordinary tracing can include raw requests and connector errors; do not mirror
+it to a diagnostic receiver. The exclusive processor retains only fixed local
+GraphQL ancestry and POST/send spans, without baggage, events, status text or
+links. Requests carrying trace context or baggage are excluded, not re-rooted.
+
+Only the resolved `app.GetMeteroidInvoice` remote join on `app.meteroid`
+(`get_invoice`, v0.2, one variable set, no request rewrite) adds two fields to
+`query_post`: received `http.response.status_code` (integer, omitted without
+response) and `error.type=invoice.<media>.<result>`. Media is json, other,
+missing, unknown or none (no response). Results: ok, ndc_error (decoded error
+envelope), invalid_error (unreadable/invalid error envelope), json, schema,
+limit, transport or unknown. These describe the NDC client, not upstream cause.
+Use the unique existing `send_request` child and its downstream parentage;
+missing, ambiguous, incomplete or mixed-version evidence is UNKNOWN. Do not
+infer by order. No new timeout, retry, connector call or response change.
+On leakage or ambiguity stop collection, isolate the sink and restore the
+previous approved configuration/image together; verify queues and revisions.
+
+Loopback regression (Python 3.12 with grpcio and opentelemetry-proto):
+`python packaging/hohsiang-engine/scripts/test-invoice-join.py v3/target/debug/engine [baseline-binary]`.
+The collector deliberately rejects an export. No real credentials or services.
+
 ## Migration
 
 The engine patch, build tools, acceptance suite, and dependency notices were
