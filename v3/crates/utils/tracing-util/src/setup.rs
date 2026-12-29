@@ -54,7 +54,17 @@ pub fn initialize_tracing(
     enable_stdout_export: ExportTracesStdout,
 ) -> anyhow::Result<()> {
     // install global collector configured based on RUST_LOG env var.
-    if *crate::invoice::ONLY {
+    let meter = crate::invoice::METER.as_deref();
+    if let Some(url) = meter {
+        anyhow::ensure!(!*crate::invoice::ONLY, "conflicting invoice diagnostics");
+        anyhow::ensure!(
+            reqwest::Url::parse(url)?.origin()
+                != reqwest::Url::parse(endpoint.unwrap_or(OTEL_EXPORTER_OTLP_ENDPOINT_DEFAULT))?
+                    .origin(),
+            "invoice diagnostics require a separate endpoint"
+        );
+    }
+    if *crate::invoice::ONLY || meter.is_some() {
         use tracing_subscriber::{filter::Targets, fmt::writer::MakeWriterExt, prelude::*};
 
         // Both SDK and tonic events can include the collector's raw rejection.
@@ -128,6 +138,15 @@ pub fn initialize_tracing(
         .with_batch_exporter(otlp_exporter)
         .with_span_processor(BaggageSpanProcessor());
 
+    if let Some(url) = meter {
+        let exporter = opentelemetry_otlp::SpanExporter::builder()
+            .with_tonic()
+            .with_endpoint(url)
+            .build()?;
+        let batch = opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter).build();
+        tracer_provider_builder =
+            tracer_provider_builder.with_span_processor(crate::invoice::Only(batch));
+    }
     if let ExportTracesStdout::Enable = enable_stdout_export {
         let stdout_exporter = opentelemetry_stdout::SpanExporter::default();
         tracer_provider_builder = tracer_provider_builder.with_simple_exporter(stdout_exporter);

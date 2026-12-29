@@ -8,6 +8,29 @@ already locked reqwest); engine-source.json retains the upstream checksum.
 
 ## Invoice join diagnostics (off by default)
 
+### Meteroid only (additional OTLP/gRPC destination)
+
+Requires both `HOHSIANG_INVOICE_METEROID_OTLP_ENDPOINT` (nonblank) and
+`HOHSIANG_INVOICE_DIAGNOSTICS_VERSION=v1`. Leave `HOHSIANG_INVOICE_DIAGNOSTICS_ONLY`
+unset. Startup rejects simultaneous active modes and identical OTLP origins;
+this cannot detect aliases, proxies or shared storage. Verify isolation separately.
+Ordinary tracing remains enabled as configured and may contain sensitive data.
+Never route it to the diagnostic destination. Only the marked join's existing
+`send_request` and `query_post` are projected there, with fixed service name
+`engine-meteroid-diagnostics`, original IDs and timing, and only the receipt
+fields below. No plugin projection, Final marker or Final context repair.
+The marker is restricted to the first POST; a receipt after redirect describes
+the resulting response, not the first redirect status. Export failure is not
+an application error. Remove the dedicated endpoint and version and restart to
+turn off; verify all replicas and queues. Test both sinks before any use.
+
+No live provenance is established: independently verify original header presence
+survives ingress, the caller cannot supply context on the connector path and
+no alternate route reaches the receiver. Keep off without that evidence and
+explicit activation approval. The marker does not authenticate services.
+
+### Legacy exclusive mode
+
 `HOHSIANG_INVOICE_DIAGNOSTICS_ONLY=true` **replaces** ordinary trace export for
 this process. Use only in a separately approved isolated window, with an
 explicit trusted OTLP endpoint, fixed service name and stdout tracing off.
@@ -31,6 +54,8 @@ trusted route without redirects or context removal, and verify collector isolati
 and rollback. The switch does not detect mixed deployments. On drift stop both
 outputs, drain queues and disable the switches before reverting. Missing evidence
 is not proof a request was absent.
+
+### Receipt and offline checks (both modes)
 
 Only the resolved `app.GetMeteroidInvoice` remote join on `app.meteroid`
 (`get_invoice`, v0.2, one variable set, no request rewrite) adds two fields to

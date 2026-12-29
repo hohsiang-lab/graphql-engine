@@ -329,7 +329,7 @@ impl Tracer {
         });
 
         let name = name.into();
-        let parent_context = if *crate::invoice::ONLY
+        let parent_context = if (*crate::invoice::ONLY || crate::invoice::METER.is_some())
             && name == "/graphql"
             && !parent_context.span().span_context().is_valid()
             && !crate::invoice::has_context(parent_headers)
