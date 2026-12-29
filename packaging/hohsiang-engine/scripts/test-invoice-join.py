@@ -99,7 +99,7 @@ class Collector(rpc.TraceServiceServicer):
         batches.append(request.SerializeToString())
         if fail.is_set():
             failed.set()
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "fixture rejection")
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "collector_canary")
         spans.extend(
             s for r in request.resource_spans for scope in r.scope_spans for s in scope.spans
         )
@@ -161,9 +161,18 @@ def run(tmp, ndc, collector, enabled):
             "--otlp-endpoint",
             f"http://127.0.0.1:{target}",
         ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         env={
             "OTEL_BSP_SCHEDULE_DELAY": "50",
-            **({"HOHSIANG_INVOICE_DIAGNOSTICS_ONLY": "true"} if enabled else {}),
+            **(
+                {
+                    "HOHSIANG_INVOICE_DIAGNOSTICS_ONLY": "true",
+                    "RUST_LOG": "info,opentelemetry-otlp=debug",
+                }
+                if enabled
+                else {}
+            ),
         },
     )
     try:
@@ -198,7 +207,11 @@ def run(tmp, ndc, collector, enabled):
             (422, "text/plain", b"fixture_canary", "other.invalid_error"),
             (200, None, b"bad", "missing.json"),
             (200, "application/json", b"{}", "json.schema"),
+            (200, 'application/json; note="unfinished', b"{}", "unknown.schema"),
+            (200, 'application/json; note="a,b;c"', b"{}", "json.schema"),
+            (200, "text/plain; broken", b"{}", "unknown.schema"),
             (200, "application/json", b" " * 257, "json.limit"),
+            (200, "application/json; charset=utf-8, text/plain", good, "unknown.ok"),
         ]
         ndc.ids = [1]
         outputs = []
@@ -208,7 +221,8 @@ def run(tmp, ndc, collector, enabled):
             outputs.append(query())
             expected[wire[-1]] = (status, "invoice." + kind)
         assert json.loads(outputs[0]) == {"data": {"records": [{"alias": 7}]}}
-        assert all(json.loads(o)["errors"] for o in outputs[1:])
+        assert outputs[-1] == outputs[0]
+        assert all(json.loads(o)["errors"] for o in outputs[1:-1])
         assert all(b"fixture_canary" not in o for o in outputs[2:])
         assert calls == ["records", "get_invoice"] * len(cases)
         try:
@@ -266,12 +280,26 @@ def run(tmp, ndc, collector, enabled):
         fail.set()
         assert query() == outputs[0] and failed.wait(10)
         assert query() == outputs[0]
-        assert calls.count("get_invoice") == calls.count("records") == len(cases) + 5
+        fail.clear()
+        before = len(spans)
+        assert query() == outputs[0]
+        for _ in range(200):
+            if len(spans) > before:
+                break
+            time.sleep(0.05)
+        assert len(spans) > before
+        assert calls.count("get_invoice") == calls.count("records") == len(cases) + 6
         assert "GET" not in calls
         return outputs
     finally:
         proc.terminate()
-        proc.wait(timeout=10)
+        stdout, stderr = proc.communicate(timeout=10)
+        if enabled:
+            if failed.is_set():
+                assert b"invoice trace export failed" in stderr
+            for stream in (stdout, stderr, *batches):
+                assert b"collector_canary" not in stream
+                assert b"fixture_canary" not in stream
 
 
 if __name__ == "__main__":

@@ -689,18 +689,55 @@ fn media(headers: &HeaderMap) -> &'static str {
     let mut values = headers.get_all(http::header::CONTENT_TYPE).iter();
     match (values.next(), values.next()) {
         (None, _) => "missing",
-        (Some(value), None) => match value
-            .to_str()
-            .ok()
-            .and_then(|s| s.split(';').next())
-            .map(str::trim)
-        {
+        (Some(value), None) => match value.to_str().ok().and_then(single_media_type) {
             Some(s) if s.eq_ignore_ascii_case("application/json") => "json",
-            Some(s) if !s.contains(',') && s.contains('/') => "other",
-            _ => "unknown",
+            Some(_) => "other",
+            None => "unknown",
         },
         _ => "unknown",
     }
+}
+
+// Validate the entire field: commas are legal inside quoted parameters only.
+fn single_media_type(value: &str) -> Option<&str> {
+    fn token(c: char) -> bool {
+        c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)
+    }
+    let (kind, mut rest) = value.split_once(';').unwrap_or((value, ""));
+    let kind = kind.trim();
+    let (ty, subtype) = kind.split_once('/')?;
+    if ty.is_empty() || subtype.is_empty() || !ty.chars().chain(subtype.chars()).all(token) {
+        return None;
+    }
+    while !rest.trim_start().is_empty() {
+        let (name, value) = rest.trim_start().split_once('=')?;
+        if name.is_empty() || !name.chars().all(token) {
+            return None;
+        }
+        let tail = if let Some(quoted) = value.strip_prefix('"') {
+            let mut chars = quoted.chars();
+            loop {
+                match chars.next()? {
+                    '"' => break chars.as_str(),
+                    '\\' => {
+                        chars.next()?;
+                    }
+                    _ => (),
+                }
+            }
+        } else {
+            let tail = value.trim_start_matches(token);
+            if tail.len() == value.len() {
+                return None;
+            }
+            tail
+        };
+        rest = match tail.trim_start() {
+            "" => break,
+            more => more.strip_prefix(';')?,
+        };
+    }
+    Some(kind)
 }
 
 /// Execute a request and deserialize the JSON response

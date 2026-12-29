@@ -54,7 +54,33 @@ pub fn initialize_tracing(
     enable_stdout_export: ExportTracesStdout,
 ) -> anyhow::Result<()> {
     // install global collector configured based on RUST_LOG env var.
-    tracing_subscriber::fmt::init();
+    if *crate::invoice::ONLY {
+        use tracing_subscriber::{filter::Targets, fmt::writer::MakeWriterExt, prelude::*};
+
+        // Both SDK and tonic events can include the collector's raw rejection.
+        let writer = std::io::stdout
+            .with_filter(|meta| {
+                !matches!(
+                    meta.name(),
+                    "BatchSpanProcessor.ExportError" | "TonicTracesClient.ExportFailed"
+                )
+            })
+            .or_else(|| {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "invoice trace export failed");
+                std::io::sink()
+            });
+        let targets = std::env::var("RUST_LOG").map_or_else(
+            |_| Targets::new().with_default(tracing_subscriber::fmt::Subscriber::DEFAULT_MAX_LEVEL),
+            |s| s.parse().unwrap_or_default(),
+        );
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_writer(writer))
+            .with(targets)
+            .init();
+    } else {
+        tracing_subscriber::fmt::init();
+    }
 
     global::set_text_map_propagator(TextMapCompositePropagator::new(vec![
         Box::new(TraceContextPropagator::new()),
