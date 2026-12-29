@@ -32,11 +32,11 @@ def metadata(url, forged):
     doc = fixture["metadata"](url)
     graph = doc["subgraphs"][0]
     graph["name"] = "app"
-    objects = graph["objects"] = [
-        o for o in graph["objects"]
-        if o["kind"] != "LifecyclePluginHook" or o["definition"]["pre"] == "response"
-    ]
-    (hook,) = [o for o in objects if o["kind"] == "LifecyclePluginHook"]
+    objects = graph["objects"]
+    hooks = {o["definition"]["pre"]: o for o in objects if o["kind"] == "LifecyclePluginHook"}
+    if forged != "hooks":
+        objects.remove(hooks["parse"])
+    hook = hooks["response"]
     other = hook["definition"]
     other["url"]["value"] = url + "/other"
     other["name"] = "fixture_canary"
@@ -48,6 +48,12 @@ def metadata(url, forged):
     }
     if forged == "final":
         final["definition"]["config"]["request"]["headers"]["additional"][PRIVATE] = {"value": "private_canary"}
+    if forged == "hooks":
+        other["config"]["mode"] = {"type": "asynchronous"}
+        for plugin in (other, hooks["parse"]["definition"]):
+            plugin["config"]["request"]["headers"]["additional"] = {
+                PRIVATE: {"value": "private_canary"}, "X-Control": {"value": "ordinary"},
+            }
     objects.append(final)
     link = copy.deepcopy(objects[0])
     link["definition"]["name"] = "meteroid"
@@ -141,6 +147,17 @@ class Connector(BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         hop = req.get("collection", self.path)
         self.server.received.append((hop, self.headers))
+        if self.server.hooks and hop in ("/parse", "/other"):
+            self.send_response(307)
+            self.send_header("Location", hop + "2")
+            self.end_headers()
+            return
+        if hop in ("/parse2", "/other2"):
+            self.send_response(204)
+            self.end_headers()
+            if hop == "/other2":
+                self.server.async_done.set()
+            return
         if self.server.redirect and hop in ("get_invoice", "/final") and self.path != "/second":
             self.send_response(307)
             self.send_header("Location", "/second")
@@ -173,6 +190,8 @@ class Connector(BaseHTTPRequestHandler):
 def run(tmp, ndc, collector, enabled, version, forged, redirect):
     ndc.received = []
     ndc.redirect = redirect
+    ndc.hooks = forged == "hooks"
+    ndc.async_done = threading.Event()
     auth = {
         "version": "v2",
         "definition": {"mode": {"noAuth": {"role": "admin", "sessionVariables": {}}}},
@@ -187,7 +206,7 @@ def run(tmp, ndc, collector, enabled, version, forged, redirect):
     collector.start()
     proc = subprocess.Popen(
         [
-            sys.argv[1 if enabled or version else -1],
+            sys.argv[1 if enabled or version or redirect else -1],
             "--host",
             "127.0.0.1",
             "--port",
@@ -278,6 +297,19 @@ def run(tmp, ndc, collector, enabled, version, forged, redirect):
             (200, "application/json;; broken", good, "unknown.ok"),
         ]
         ndc.ids = [1]
+        if ndc.hooks:
+            ndc.reply = cases[0][:3]
+            assert json.loads(query()) == {"data": {"records": [{"alias": 7}]}}
+            assert ndc.async_done.wait(5)
+            for path in ("/parse", "/other"):
+                (first,) = [h for k, h in ndc.received if k == path]
+                (second,) = [h for k, h in ndc.received if k == path + "2"]
+                (parent,) = first.get_all("traceparent")
+                for h in (first, second):
+                    assert h.get_all("traceparent") == [parent]
+                    assert h.get_all("X-Control") == ["ordinary"]
+                    assert PRIVATE not in h, path
+            return
         if ndc.redirect:
             ndc.reply = cases[0][:3]
             external = "00-" + "1" * 32 + "-" + "2" * 16 + "-01"
@@ -425,6 +457,9 @@ if __name__ == "__main__":
         (False, "v1", "final", True),
         (True, "v1", "final", True),
         (True, "v1", "meteroid", True),
+        (False, None, "hooks", True),
+        (False, "v1", "hooks", True),
+        (True, "v1", "hooks", True),
     ]:
         failed.clear()
         collector = grpc.server(ThreadPoolExecutor(2))
