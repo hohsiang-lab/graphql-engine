@@ -212,6 +212,12 @@ def run(tmp, ndc, collector, enabled):
             (200, "text/plain; broken", b"{}", "unknown.schema"),
             (200, "application/json", b" " * 257, "json.limit"),
             (200, "application/json; charset=utf-8, text/plain", good, "unknown.ok"),
+            (200, "application/json;; charset=utf-8", good, "json.ok"),
+            (200, 'text/plain; ; note="a,b;c"', good, "other.ok"),
+            (200, 'application/json; note="\xe9"', good, "json.ok"),
+            (200, 'text/plain; note="\\\xff";', good, "other.ok"),
+            (200, "application/json;; note=\xe9", good, "unknown.ok"),
+            (200, "application/json;; broken", good, "unknown.ok"),
         ]
         ndc.ids = [1]
         outputs = []
@@ -221,8 +227,11 @@ def run(tmp, ndc, collector, enabled):
             outputs.append(query())
             expected[wire[-1]] = (status, "invoice." + kind)
         assert json.loads(outputs[0]) == {"data": {"records": [{"alias": 7}]}}
-        assert outputs[-1] == outputs[0]
-        assert all(json.loads(o)["errors"] for o in outputs[1:-1])
+        for output, (_, _, body, _) in zip(outputs, cases, strict=True):
+            if body == good:
+                assert output == outputs[0]
+            else:
+                assert json.loads(output)["errors"]
         assert all(b"fixture_canary" not in o for o in outputs[2:])
         assert calls == ["records", "get_invoice"] * len(cases)
         try:

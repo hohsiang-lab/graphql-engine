@@ -689,8 +689,8 @@ fn media(headers: &HeaderMap) -> &'static str {
     let mut values = headers.get_all(http::header::CONTENT_TYPE).iter();
     match (values.next(), values.next()) {
         (None, _) => "missing",
-        (Some(value), None) => match value.to_str().ok().and_then(single_media_type) {
-            Some(s) if s.eq_ignore_ascii_case("application/json") => "json",
+        (Some(value), None) => match single_media_type(value.as_bytes()) {
+            Some(s) if s.eq_ignore_ascii_case(b"application/json") => "json",
             Some(_) => "other",
             None => "unknown",
         },
@@ -699,43 +699,47 @@ fn media(headers: &HeaderMap) -> &'static str {
 }
 
 // Validate the entire field: commas are legal inside quoted parameters only.
-fn single_media_type(value: &str) -> Option<&str> {
-    fn token(c: char) -> bool {
-        c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)
-    }
-    let (kind, mut rest) = value.split_once(';').unwrap_or((value, ""));
-    let kind = kind.trim();
-    let (ty, subtype) = kind.split_once('/')?;
-    if ty.is_empty() || subtype.is_empty() || !ty.chars().chain(subtype.chars()).all(token) {
-        return None;
-    }
-    while !rest.trim_start().is_empty() {
-        let (name, value) = rest.trim_start().split_once('=')?;
-        if name.is_empty() || !name.chars().all(token) {
-            return None;
+fn single_media_type(value: &[u8]) -> Option<&[u8]> {
+    fn token(input: &mut &[u8]) -> Option<()> {
+        let start = input.len();
+        while let Some((byte, rest)) = input.split_first()
+            && (byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(byte))
+        {
+            *input = rest;
         }
-        let tail = if let Some(quoted) = value.strip_prefix('"') {
-            let mut chars = quoted.chars();
-            loop {
-                match chars.next()? {
-                    '"' => break chars.as_str(),
-                    '\\' => {
-                        chars.next()?;
+        (input.len() < start).then_some(())
+    }
+    let value = value.trim_ascii();
+    let mut rest = value;
+    token(&mut rest)?;
+    rest = rest.strip_prefix(b"/")?;
+    token(&mut rest)?;
+    let kind = &value[..value.len() - rest.len()];
+    while !rest.is_empty() {
+        rest = rest
+            .trim_ascii_start()
+            .strip_prefix(b";")?
+            .trim_ascii_start();
+        // RFC 9110 §5.6.6 permits empty parameter slots.
+        if rest.is_empty() || rest.starts_with(b";") {
+            continue;
+        }
+        token(&mut rest)?;
+        rest = rest.strip_prefix(b"=")?;
+        if let Some(quoted) = rest.strip_prefix(b"\"") {
+            let mut bytes = quoted.iter();
+            rest = loop {
+                match bytes.next()? {
+                    b'"' => break bytes.as_slice(),
+                    b'\\' => {
+                        bytes.next()?;
                     }
                     _ => (),
                 }
-            }
+            };
         } else {
-            let tail = value.trim_start_matches(token);
-            if tail.len() == value.len() {
-                return None;
-            }
-            tail
-        };
-        rest = match tail.trim_start() {
-            "" => break,
-            more => more.strip_prefix(';')?,
-        };
+            token(&mut rest)?;
+        }
     }
     Some(kind)
 }
