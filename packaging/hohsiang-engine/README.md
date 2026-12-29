@@ -2,8 +2,9 @@
 
 This package builds the patched Rust V3 engine from this repository's `v3/`
 source and publishes it as `devhohing/hasura-engine` for Linux/AMD64.
-The release Dockerfile preserves the original Rust, base-image, Cargo lock,
-and Debian snapshot pins.
+The release Dockerfile preserves the original Rust, base-image and Debian
+snapshot pins. It checks the fork's Cargo.lock (tracing-util also uses the
+already locked reqwest); engine-source.json retains the upstream checksum.
 
 ## Invoice join diagnostics (off by default)
 
