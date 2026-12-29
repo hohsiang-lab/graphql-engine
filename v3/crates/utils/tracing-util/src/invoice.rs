@@ -19,12 +19,31 @@ pub fn local_root() -> bool {
 }
 
 pub fn has_context(headers: &http::HeaderMap) -> bool {
-    headers.keys().any(|key| {
-        matches!(
-            key.as_str(),
-            "traceparent" | "tracestate" | "traceresponse" | "b3" | "baggage"
-        ) || key.as_str().starts_with("x-b3-")
-    })
+    headers.keys().any(is_context_header)
+}
+
+fn is_context_header(key: &http::HeaderName) -> bool {
+    matches!(
+        key.as_str(),
+        "traceparent" | "tracestate" | "traceresponse" | "b3" | "baggage"
+    ) || key.as_str().starts_with("x-b3-")
+}
+
+const FINAL: &str = "phone-policy-final";
+
+pub fn protect_final_context(name: &str, headers: &mut http::HeaderMap) {
+    if *ONLY && name == FINAL {
+        // Plugin metadata must not replace the current span or add a competing parent.
+        let keys: Vec<_> = headers
+            .keys()
+            .filter(|k| is_context_header(k))
+            .cloned()
+            .collect();
+        for key in keys {
+            headers.remove(key);
+        }
+        headers.extend(crate::get_trace_headers());
+    }
 }
 
 #[derive(Debug)]
@@ -43,9 +62,14 @@ impl SpanProcessor for Only {
                 .attributes
                 .contains(&KeyValue::new("invoice.local", true))
             || !span.span_context.trace_state().header().is_empty()
+            || (span.name == "execute_sync_pre_response_plugin"
+                && !span
+                    .attributes
+                    .contains(&KeyValue::new("plugin.name", FINAL)))
             || !matches!(
                 span.name.as_ref(),
                 "/graphql"
+                    | "execute_sync_pre_response_plugin"
                     | "handle_request"
                     | "execute_query"
                     | "execute"

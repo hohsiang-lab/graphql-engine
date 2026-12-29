@@ -155,7 +155,8 @@ pub async fn execute_plugin(
         response,
     )
     .map_err(|err| Error::BuildRequestError(config.name.clone(), err))?;
-    let req = http_request_builder.build().map_err(Error::ReqwestError)?;
+    let mut req = http_request_builder.build().map_err(Error::ReqwestError)?;
+    tracing_util::invoice::protect_final_context(&config.name, req.headers_mut());
     let response = http_client
         .execute(req)
         .await
