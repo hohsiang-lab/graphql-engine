@@ -647,18 +647,19 @@ fn construct_request(
 pub(crate) struct InvoiceJoin;
 
 fn record_invoice<T>(response: Option<(u16, &'static str)>, result: &Result<T, Error>) {
-    use tracing_util::{AttributeVisibility::Default, set_attribute_on_active_span as record};
     let media = if let Some((code, media)) = response {
         if !(100..=599).contains(&code) {
             return;
         }
-        record(Default, "http.response.status_code", i64::from(code));
         media
     } else {
         "none"
     };
     let class = invoice_class(result);
-    record(Default, "error.type", format!("invoice.{media}.{class}"));
+    tracing_util::invoice::record(
+        response.map(|(code, _)| code),
+        format!("invoice.{media}.{class}"),
+    );
 }
 
 fn invoice_class<T>(result: &Result<T, Error>) -> &'static str {
@@ -775,11 +776,12 @@ where
                             s.is_recording() && s.span_context().is_sampled()
                         });
                     let (client, req) = request.headers(headers).build_split();
+                    invoice = invoice && (req.is_ok() || tracing_util::invoice::exclusive());
                     tracing_util::invoice::send(
                         &client,
                         req?,
                         tracing_util::invoice::Hop::Ndc {
-                            invoice_join: invoice,
+                            invoice_join: &mut invoice,
                         },
                     )
                     .await

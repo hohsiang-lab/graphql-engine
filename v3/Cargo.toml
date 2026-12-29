@@ -168,6 +168,7 @@ tokio-stream = "0.1"
 tokio-test = "0.4"
 tokio-tungstenite = "0.29.0"
 tokio-util = { version = "0.7", features = ["compat", "io", "io-util"] }
+tonic = { version = "0.14", default-features = false }
 tower = "0.5"
 # Prefer zstd-encoded request bodies, but also support gzip in case a client can't do that
 tower-http = { version = "0.6", features = ["cors", "fs", "decompression-gzip", "decompression-zstd", "compression-gzip", "compression-zstd", "trace" ] }

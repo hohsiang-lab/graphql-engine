@@ -36,7 +36,7 @@ RUN printf '%s\n' \
 COPY v3 /src/hasura/v3
 WORKDIR /src/hasura/v3
 RUN printf '%s\n' \
-      'c7afe047a311d444ed2ae1c7410c643f3ad3b54f7a2fc33a9cf06b63373a27de  Cargo.lock' \
+      'f0ad2b1b46e5d524e0eadb109dcc9f90af762e592206156c5530c25c9b0ca8cd  Cargo.lock' \
       | sha256sum --check --strict \
     && cargo test --locked -p lang-graphql \
     && RELEASE_VERSION=ngo1171-e2fe50dc-6d5b4cee cargo build --locked --release --bin engine \

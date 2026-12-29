@@ -125,11 +125,24 @@ failed = threading.Event()
 
 class Collector(rpc.TraceServiceServicer):
     def Export(self, request, context):
+        diagnostic_routes.append(dict(context.invocation_metadata()).get("x-synthetic-route"))
         batches.append(request.SerializeToString())
         if fail.is_set():
             failed.set()
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "collector_canary")
         spans.extend(
+            s for r in request.resource_spans for scope in r.scope_spans for s in scope.spans
+        )
+        return pb.ExportTraceServiceResponse()
+
+
+ordinary = []
+
+
+class Ordinary(rpc.TraceServiceServicer):
+    def Export(self, request, context):
+        ordinary_routes.append(dict(context.invocation_metadata()).get("x-synthetic-route"))
+        ordinary.extend(
             s for r in request.resource_spans for scope in r.scope_spans for s in scope.spans
         )
         return pb.ExportTraceServiceResponse()
@@ -204,9 +217,17 @@ def run(tmp, ndc, collector, enabled, version, forged, redirect):
     base = f"http://127.0.0.1:{port}"
     target = collector.add_insecure_port("127.0.0.1:0")
     collector.start()
+    if separate:
+        normal = grpc.server(ThreadPoolExecutor(2))
+        rpc.add_TraceServiceServicer_to_server(Ordinary(), normal)
+        diagnostic = target
+        target = normal.add_insecure_port("127.0.0.1:0")
+        normal.start()
+        if forged == "same-sink":
+            diagnostic = f"{target}/"
     proc = subprocess.Popen(
         [
-            sys.argv[1 if enabled or version or redirect else -1],
+            sys.argv[1 if results or separate or enabled or version or redirect else -1],
             "--host",
             "127.0.0.1",
             "--port",
@@ -223,7 +244,12 @@ def run(tmp, ndc, collector, enabled, version, forged, redirect):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env={
+            **otlp_headers,
             "OTEL_BSP_SCHEDULE_DELAY": "50",
+            **({
+                "HOHSIANG_INVOICE_METEROID_OTLP_ENDPOINT": f"http://127.0.0.1:{diagnostic}",
+                "RUST_LOG": "info,opentelemetry-otlp=debug",
+            } if separate else {}),
             **({"HOHSIANG_INVOICE_DIAGNOSTICS_VERSION": version} if version else {}),
             **(
                 {
@@ -236,6 +262,9 @@ def run(tmp, ndc, collector, enabled, version, forged, redirect):
         },
     )
     try:
+        if separate and (enabled or forged == "same-sink"):
+            assert proc.wait(timeout=5) != 0
+            return
         for _ in range(100):
             assert proc.poll() is None
             try:
@@ -333,7 +362,10 @@ def run(tmp, ndc, collector, enabled, version, forged, redirect):
                 for name, h, redirected in [("meteroid", first, second), ("final", final, last)]:
                     (parent,) = h.get_all("traceparent")
                     assert redirected.get_all("traceparent") == [parent]
-                    issue = enabled and version == "v1" and not headers and name != forged
+                    issue = (enabled or (separate and name == "meteroid")) and version == "v1" and not headers and name != forged
+                    if separate and name == "final":
+                        assert h["baggage"] == "test=fixture_canary"
+                        assert parent == "00-" + "a" * 32 + "-" + "b" * 16 + "-01"
                     assert h.get_all(PRIVATE, []) == ([f"v1:{name}:{parent}"] if issue else []), name
             return
         outputs = []
@@ -372,7 +404,12 @@ def run(tmp, ndc, collector, enabled, version, forged, redirect):
         ndc.ids = [1]
         ndc.reply = cases[0][:3]
         for _ in range(200):
-            if sum(s.name == "/graphql" for s in spans) >= len(cases) + (3 if enabled else 4):
+            if separate:
+                if sum(s.name == "/graphql" for s in ordinary) >= len(cases) + 4 and (
+                    version != "v1" or len(spans) >= 2 * len(expected)
+                ):
+                    break
+            elif sum(s.name == "/graphql" for s in spans) >= len(cases) + (3 if enabled else 4):
                 break
             time.sleep(0.05)
         posts = [s for s in spans if s.name == "query_post"]
@@ -382,17 +419,37 @@ def run(tmp, ndc, collector, enabled, version, forged, redirect):
             if version == "v1":
                 if kind == "get_invoice" and parent in expected:
                     signal = [f"v1:meteroid:{parent}"]
-                if kind == "/final" and parent.split("-")[1] not in ("1" * 32, "3" * 32):
+                if not separate and kind == "/final" and parent.split("-")[1] not in ("1" * 32, "3" * 32):
                     signal = [f"v1:final:{parent}"]
             assert h.get_all(PRIVATE, []) == signal, kind
-        if not enabled:
+        if separate:
+            assert len(finals) == len(cases) + 3
+            assert all(b == "test=fixture_canary" for _, b in finals)
+            assert sum(s.name == "query_post" for s in ordinary) == 2 * (len(cases) + 3)
+            assert any(s.name == "execute_sync_pre_response_plugin" for s in ordinary)
+            assert not any(a.key in ("invoice.local", "error.type") for s in ordinary for a in s.attributes)
+            if version != "v1":
+                assert not batches
+                return outputs
+            assert len(posts) == len(expected) and len(spans) == 2 * len(posts)
+            for batch in batches:
+                for resource in pb.ExportTraceServiceRequest.FromString(batch).resource_spans:
+                    assert [(a.key, a.value.string_value) for a in resource.resource.attributes] == [
+                        ("service.name", "engine-meteroid-diagnostics")
+                    ]
+            normal_ids = {(s.trace_id, s.span_id, s.parent_span_id, s.name) for s in ordinary}
+            for s in spans:
+                assert (s.trace_id, s.span_id, s.parent_span_id, s.name) in normal_ids
+                assert not s.status.code
+        elif not enabled:
             assert len(posts) == 2 * (len(cases) + 3) and not any(
                 a.key == "error.type" for s in posts for a in s.attributes
             )
             assert finals and all(b == "test=fixture_canary" for _, b in finals)
             return outputs
         assert not any(b"fixture_canary" in b for b in batches)
-        assert len(posts) == 2 * (len(expected) + 1), len(posts)
+        if not separate:
+            assert len(posts) == 2 * (len(expected) + 1), len(posts)
         index = {(s.trace_id, s.span_id): s for s in spans}
         assert len(index) == len(spans)
         for s in spans:
@@ -408,17 +465,19 @@ def run(tmp, ndc, collector, enabled, version, forged, redirect):
             key = f"00-{s.trace_id.hex()}-{child.span_id.hex()}-01"
             actual = attrs["http.response.status_code"].int_value, attrs["error.type"].string_value
             assert actual == expected.pop(key), actual
-            while s.parent_span_id:
-                s = index[s.trace_id, s.parent_span_id]
-            assert s.name == "/graphql"
+            if not separate:
+                while s.parent_span_id:
+                    s = index[s.trace_id, s.parent_span_id]
+                assert s.name == "/graphql"
         assert not expected
-        assert len(finals) == len(cases) + 3
-        parents = [s for s in spans if s.name == "execute_sync_pre_response_plugin"]
-        assert len(parents) == len(cases) + 2, len(parents)
-        assert len({s.trace_id for s in parents}) == len(parents)
-        for parent in parents:
-            assert index[parent.trace_id, parent.parent_span_id].name == "/graphql"
-            assert finals.count((f"00-{parent.trace_id.hex()}-{parent.span_id.hex()}-01", None)) == 1
+        if not separate:
+            assert len(finals) == len(cases) + 3
+            parents = [s for s in spans if s.name == "execute_sync_pre_response_plugin"]
+            assert len(parents) == len(cases) + 2, len(parents)
+            assert len({s.trace_id for s in parents}) == len(parents)
+            for parent in parents:
+                assert index[parent.trace_id, parent.parent_span_id].name == "/graphql"
+                assert finals.count((f"00-{parent.trace_id.hex()}-{parent.span_id.hex()}-01", None)) == 1
         fail.set()
         assert query() == outputs[0] and failed.wait(10)
         assert query() == outputs[0]
@@ -434,21 +493,28 @@ def run(tmp, ndc, collector, enabled, version, forged, redirect):
         assert "GET" not in calls
         return outputs
     finally:
+        if separate:
+            normal.stop(0).wait()
         proc.terminate()
         stdout, stderr = proc.communicate(timeout=10)
         for stream in (stdout, stderr, *batches):
             assert b"private_canary" not in stream and b"v1:meteroid:" not in stream and b"v1:final:" not in stream
-        if enabled:
+        if forged == "same-sink":
+            assert b"separate endpoint" in stderr
+        if separate and enabled:
+            assert b"conflicting invoice diagnostics" in stderr
+        if enabled or separate:
             if failed.is_set():
                 assert b"invoice trace export failed" in stderr
             for stream in (stdout, stderr, *batches):
+                assert b"general_canary" not in stream and b"traces_canary" not in stream
                 assert b"collector_canary" not in stream
                 assert b"fixture_canary" not in stream
 
 
 if __name__ == "__main__":
     results = []
-    for enabled, version, forged, redirect in [
+    modes = [
         (False, None, False, False),
         (True, None, False, False),
         (True, "v1", False, False),
@@ -460,7 +526,25 @@ if __name__ == "__main__":
         (False, None, "hooks", True),
         (False, "v1", "hooks", True),
         (True, "v1", "hooks", True),
+    ]
+    general = {"OTEL_EXPORTER_OTLP_HEADERS": "x-synthetic-route=general_canary"}
+    traces = {"OTEL_EXPORTER_OTLP_TRACES_HEADERS": "x-synthetic-route=traces_canary"}
+    for separate, (enabled, version, forged, redirect), otlp_headers, expected_route in [
+        *((False, mode, {}, None) for mode in modes),
+        (True, (False, "v1", False, True), general, "general_canary"),
+        (True, (False, "v1", False, True), traces, "traces_canary"),
+        (True, (False, "v1", False, True), general | traces, "traces_canary"),
+        *((True, mode, {}, None) for mode in [
+            (False, "v1", False, True), (False, "v1", "meteroid", True),
+            (False, "v1", "final", True), (False, "v1", "hooks", True),
+            (False, "v1", "same-sink", False),
+            (True, "v1", False, False), (False, None, False, False),
+            (False, "v2", False, False), (False, "v1", False, False),
+        ]),
+        (False, (False, None, False, False), {}, None),
     ]:
+        ordinary_routes, diagnostic_routes = [], []
+        ordinary.clear()
         failed.clear()
         collector = grpc.server(ThreadPoolExecutor(2))
         rpc.add_TraceServiceServicer_to_server(Collector(), collector)
@@ -476,5 +560,9 @@ if __name__ == "__main__":
             finally:
                 ndc.shutdown()
                 collector.stop(0).wait()
+        if separate and version == "v1" and not enabled and not forged:
+            assert set(ordinary_routes) == {expected_route}
+            assert set(diagnostic_routes) == {None}, expected_route
     assert results[0] == results[1] == results[2]
-    print("PASS: wire parity, unique parentage, redaction, context, failed export, v1 and 307")
+    assert all(result == results[0] for result in results[-4:])
+    print(f"PASS: {len(results)} modes, wire parity, parentage, redaction, rejection, 307, isolated OTLP and rollback")

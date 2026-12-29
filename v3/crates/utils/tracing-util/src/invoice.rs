@@ -1,18 +1,31 @@
-//! Exclusive, opt-in source filter. Normal spans can carry raw queries and connector errors.
+//! Opt-in source projections. Normal spans can carry raw queries and connector errors.
 use opentelemetry::{
     Context, KeyValue,
-    trace::{Span, Status},
+    trace::{Span, SpanId, Status, TraceId},
 };
 use opentelemetry_sdk::{
     Resource,
     error::OTelSdkResult,
     trace::{BatchSpanProcessor, SpanData, SpanEvents, SpanLinks, SpanProcessor},
 };
-use std::{sync::LazyLock, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
 
 pub(crate) static ONLY: LazyLock<bool> =
     LazyLock::new(|| std::env::var("HOHSIANG_INVOICE_DIAGNOSTICS_ONLY").as_deref() == Ok("true"));
+pub(crate) static METER: LazyLock<Option<String>> = LazyLock::new(|| {
+    std::env::var("HOHSIANG_INVOICE_METEROID_OTLP_ENDPOINT")
+        .ok()
+        .filter(|url| !url.trim().is_empty() && *V1)
+});
 pub(crate) struct LocalRoot;
+
+pub fn exclusive() -> bool {
+    *ONLY
+}
 
 pub fn local_root() -> bool {
     Context::current().get::<LocalRoot>().is_some()
@@ -36,12 +49,12 @@ static V1: LazyLock<bool> =
     LazyLock::new(|| std::env::var("HOHSIANG_INVOICE_DIAGNOSTICS_VERSION").as_deref() == Ok("v1"));
 
 pub enum Hop<'a> {
-    Ndc { invoice_join: bool },
+    Ndc { invoice_join: &'a mut bool },
     SyncPlugin(&'a str),
 }
 
 fn signal(headers: &http::HeaderMap, name: &str) -> Option<http::HeaderValue> {
-    if !*ONLY || !*V1 || !local_root() {
+    if !*V1 || !local_root() || (!*ONLY && (METER.is_none() || name != "meteroid")) {
         return None;
     }
     let expected = crate::get_trace_headers();
@@ -81,20 +94,27 @@ pub async fn send(
 ) -> reqwest::Result<reqwest::Response> {
     let headers = req.headers_mut();
     let forged = headers.remove(PRIVATE).is_some();
-    let name = match hop {
-        Hop::Ndc { invoice_join: true } => Some("meteroid"),
+    let name = match &hop {
+        Hop::Ndc { invoice_join } => (**invoice_join).then_some("meteroid"),
         Hop::SyncPlugin(name) => {
             protect_final_context(name, headers);
-            (name == FINAL).then_some("final")
+            (*name == FINAL).then_some("final")
         }
-        _ => None,
     };
     if !forged
         && let Some(value) = name.and_then(|name| signal(headers, name))
         && let Some(mut first) = req.try_clone()
     {
+        if METER.is_some() {
+            project(Vec::new());
+        }
         first.headers_mut().insert(PRIVATE, value);
         return send_once(first, req).await;
+    }
+    if METER.is_some()
+        && let Hop::Ndc { invoice_join } = hop
+    {
+        *invoice_join = false;
     }
     client.execute(req).await
 }
@@ -179,22 +199,66 @@ pub fn protect_final_context(name: &str, headers: &mut http::HeaderMap) {
     }
 }
 
+// Keep diagnostic fields out of ordinary spans. Only the marked send and its
+// query own entries, consumed synchronously by on_end even on cancellation.
+type Projections = HashMap<(TraceId, SpanId), Vec<KeyValue>>;
+static PENDING: LazyLock<Mutex<Projections>> = LazyLock::new(Mutex::default);
+
+fn project(attributes: Vec<KeyValue>) {
+    crate::get_active_span(|span| {
+        let cx = span.span_context();
+        if span.is_recording()
+            && let Ok(mut pending) = PENDING.lock()
+        {
+            pending.insert((cx.trace_id(), cx.span_id()), attributes);
+        }
+    });
+}
+
+pub fn record(code: Option<u16>, kind: String) {
+    let mut attrs = vec![KeyValue::new("error.type", kind)];
+    if let Some(code) = code {
+        attrs.push(KeyValue::new("http.response.status_code", i64::from(code)));
+    }
+    if METER.is_some() {
+        project(attrs);
+    } else {
+        crate::get_active_span(|span| span.set_attributes(attrs));
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Only(pub BatchSpanProcessor);
 
 impl SpanProcessor for Only {
     fn on_start(&self, span: &mut opentelemetry_sdk::trace::Span, cx: &Context) {
-        if cx.get::<LocalRoot>().is_some() {
+        if *ONLY && cx.get::<LocalRoot>().is_some() {
             span.set_attribute(KeyValue::new("invoice.local", true));
         }
     }
 
     fn on_end(&self, mut span: SpanData) {
         if span.instrumentation_scope.name() != crate::tracer::GLOBAL_TRACER_NAME
-            || !span
-                .attributes
-                .contains(&KeyValue::new("invoice.local", true))
             || !span.span_context.trace_state().header().is_empty()
+        {
+            return;
+        }
+        if METER.is_some() {
+            if !matches!(span.name.as_ref(), "query_post" | "send_request") {
+                return;
+            }
+            let cx = &span.span_context;
+            let Some(attrs) = PENDING
+                .lock()
+                .ok()
+                .and_then(|mut pending| pending.remove(&(cx.trace_id(), cx.span_id())))
+            else {
+                return;
+            };
+            span.attributes = attrs;
+        } else if !span
+            .attributes
+            .contains(&KeyValue::new("invoice.local", true))
             || (span.name == "execute_sync_pre_response_plugin"
                 && !span
                     .attributes
@@ -257,6 +321,14 @@ impl SpanProcessor for Only {
         self.0.shutdown_with_timeout(timeout)
     }
     fn set_resource(&mut self, resource: &Resource) {
-        self.0.set_resource(resource);
+        if METER.is_some() {
+            self.0.set_resource(
+                &Resource::builder_empty()
+                    .with_service_name("engine-meteroid-diagnostics")
+                    .build(),
+            );
+        } else {
+            self.0.set_resource(resource);
+        }
     }
 }

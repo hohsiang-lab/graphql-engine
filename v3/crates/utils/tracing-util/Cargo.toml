@@ -20,6 +20,7 @@ opentelemetry-semantic-conventions = { workspace = true }
 opentelemetry-stdout = { workspace = true }
 opentelemetry-zipkin = { workspace = true }
 opentelemetry_sdk = { workspace = true }
+tonic = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
