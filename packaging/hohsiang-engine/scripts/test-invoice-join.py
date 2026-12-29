@@ -125,6 +125,7 @@ failed = threading.Event()
 
 class Collector(rpc.TraceServiceServicer):
     def Export(self, request, context):
+        diagnostic_routes.append(dict(context.invocation_metadata()).get("x-synthetic-route"))
         batches.append(request.SerializeToString())
         if fail.is_set():
             failed.set()
@@ -140,6 +141,7 @@ ordinary = []
 
 class Ordinary(rpc.TraceServiceServicer):
     def Export(self, request, context):
+        ordinary_routes.append(dict(context.invocation_metadata()).get("x-synthetic-route"))
         ordinary.extend(
             s for r in request.resource_spans for scope in r.scope_spans for s in scope.spans
         )
@@ -242,6 +244,7 @@ def run(tmp, ndc, collector, enabled, version, forged, redirect):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env={
+            **otlp_headers,
             "OTEL_BSP_SCHEDULE_DELAY": "50",
             **({
                 "HOHSIANG_INVOICE_METEROID_OTLP_ENDPOINT": f"http://127.0.0.1:{diagnostic}",
@@ -504,6 +507,7 @@ def run(tmp, ndc, collector, enabled, version, forged, redirect):
             if failed.is_set():
                 assert b"invoice trace export failed" in stderr
             for stream in (stdout, stderr, *batches):
+                assert b"general_canary" not in stream and b"traces_canary" not in stream
                 assert b"collector_canary" not in stream
                 assert b"fixture_canary" not in stream
 
@@ -523,17 +527,23 @@ if __name__ == "__main__":
         (False, "v1", "hooks", True),
         (True, "v1", "hooks", True),
     ]
-    for separate, (enabled, version, forged, redirect) in [
-        *((False, mode) for mode in modes),
-        *((True, mode) for mode in [
+    general = {"OTEL_EXPORTER_OTLP_HEADERS": "x-synthetic-route=general_canary"}
+    traces = {"OTEL_EXPORTER_OTLP_TRACES_HEADERS": "x-synthetic-route=traces_canary"}
+    for separate, (enabled, version, forged, redirect), otlp_headers, expected_route in [
+        *((False, mode, {}, None) for mode in modes),
+        (True, (False, "v1", False, True), general, "general_canary"),
+        (True, (False, "v1", False, True), traces, "traces_canary"),
+        (True, (False, "v1", False, True), general | traces, "traces_canary"),
+        *((True, mode, {}, None) for mode in [
             (False, "v1", False, True), (False, "v1", "meteroid", True),
             (False, "v1", "final", True), (False, "v1", "hooks", True),
             (False, "v1", "same-sink", False),
             (True, "v1", False, False), (False, None, False, False),
             (False, "v2", False, False), (False, "v1", False, False),
         ]),
-        (False, (False, None, False, False)),
+        (False, (False, None, False, False), {}, None),
     ]:
+        ordinary_routes, diagnostic_routes = [], []
         ordinary.clear()
         failed.clear()
         collector = grpc.server(ThreadPoolExecutor(2))
@@ -550,6 +560,9 @@ if __name__ == "__main__":
             finally:
                 ndc.shutdown()
                 collector.stop(0).wait()
+        if separate and version == "v1" and not enabled and not forged:
+            assert set(ordinary_routes) == {expected_route}
+            assert set(diagnostic_routes) == {None}, expected_route
     assert results[0] == results[1] == results[2]
     assert all(result == results[0] for result in results[-4:])
     print(f"PASS: {len(results)} modes, wire parity, parentage, redaction, rejection, 307, isolated OTLP and rollback")

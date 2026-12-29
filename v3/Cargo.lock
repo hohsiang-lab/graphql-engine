@@ -6351,6 +6351,7 @@ dependencies = [
  "opentelemetry-zipkin",
  "opentelemetry_sdk",
  "reqwest",
+ "tonic",
  "tracing-subscriber",
 ]
 

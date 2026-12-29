@@ -139,9 +139,16 @@ pub fn initialize_tracing(
         .with_span_processor(BaggageSpanProcessor());
 
     if let Some(url) = meter {
+        use opentelemetry_otlp::WithTonicConfig;
+
         let exporter = opentelemetry_otlp::SpanExporter::builder()
             .with_tonic()
             .with_endpoint(url)
+            // The SDK attaches ordinary OTLP environment headers before this interceptor.
+            .with_interceptor(|mut request: tonic::Request<()>| {
+                request.metadata_mut().clear();
+                Ok(request)
+            })
             .build()?;
         let batch = opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter).build();
         tracer_provider_builder =

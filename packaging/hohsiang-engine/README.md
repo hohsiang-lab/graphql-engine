@@ -15,7 +15,9 @@ Requires both `HOHSIANG_INVOICE_METEROID_OTLP_ENDPOINT` (nonblank) and
 unset. Startup rejects simultaneous active modes and identical OTLP origins;
 this cannot detect aliases, proxies or shared storage. Verify isolation separately.
 Ordinary tracing remains enabled as configured and may contain sensitive data.
-Never route it to the diagnostic destination. Only the marked join's existing
+Never route it to the diagnostic destination. The dedicated exporter sends no
+custom gRPC metadata, including `OTEL_EXPORTER_OTLP_HEADERS` and
+`OTEL_EXPORTER_OTLP_TRACES_HEADERS`. Only the marked join's existing
 `send_request` and `query_post` are projected there, with fixed service name
 `engine-meteroid-diagnostics`, original IDs and timing, and only the receipt
 fields below. No plugin projection, Final marker or Final context repair.
