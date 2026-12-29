@@ -774,7 +774,16 @@ where
                         && tracing_util::get_active_span(|s| {
                             s.is_recording() && s.span_context().is_sampled()
                         });
-                    request.headers(headers).send().await.map_err(Error::from)
+                    let (client, req) = request.headers(headers).build_split();
+                    tracing_util::invoice::send(
+                        &client,
+                        req?,
+                        tracing_util::invoice::Hop::Ndc {
+                            invoice_join: invoice,
+                        },
+                    )
+                    .await
+                    .map_err(Error::from)
                 })
             },
         )

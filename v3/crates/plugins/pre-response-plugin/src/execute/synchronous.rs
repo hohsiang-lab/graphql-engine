@@ -155,12 +155,14 @@ pub async fn execute_plugin(
         response,
     )
     .map_err(|err| Error::BuildRequestError(config.name.clone(), err))?;
-    let mut req = http_request_builder.build().map_err(Error::ReqwestError)?;
-    tracing_util::invoice::protect_final_context(&config.name, req.headers_mut());
-    let response = http_client
-        .execute(req)
-        .await
-        .map_err(|e| Error::ErrorWhileMakingHTTPRequestToTheHook(config.name.clone(), e))?;
+    let req = http_request_builder.build().map_err(Error::ReqwestError)?;
+    let response = tracing_util::invoice::send(
+        http_client,
+        req,
+        tracing_util::invoice::Hop::SyncPlugin(&config.name),
+    )
+    .await
+    .map_err(|e| Error::ErrorWhileMakingHTTPRequestToTheHook(config.name.clone(), e))?;
     match response.status() {
         StatusCode::NO_CONTENT => Ok(RawPreResponsePluginResponse::Continue),
         StatusCode::OK => {

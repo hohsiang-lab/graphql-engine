@@ -260,7 +260,8 @@ pub async fn execute_plugin(
                         raw_request,
                     )
                     .map_err(|err| Error::BuildRequestError(config.name.clone(), err))?;
-                    let req = http_request_builder.build().map_err(Error::ReqwestError)?;
+                    let mut req = http_request_builder.build().map_err(Error::ReqwestError)?;
+                    req.headers_mut().remove(tracing_util::invoice::PRIVATE);
                     http_client.execute(req).await.map_err(|e| {
                         Error::ErrorWhileMakingHTTPRequestToTheHook(config.name.clone(), e)
                     })

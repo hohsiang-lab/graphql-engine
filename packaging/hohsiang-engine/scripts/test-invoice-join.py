@@ -2,6 +2,7 @@
 """Run with grpcio + opentelemetry-proto and a local engine binary as argv[1]."""
 
 import copy
+import http.client
 import json
 import runpy
 import socket
@@ -24,15 +25,18 @@ fixture = runpy.run_path(str(Path(__file__).with_name("test-engine-directives.py
 obj = fixture["obj"]
 
 
-def metadata(url):
+PRIVATE = "X-Ngo-Invoice-Diag"
+
+
+def metadata(url, forged):
     doc = fixture["metadata"](url)
     graph = doc["subgraphs"][0]
     graph["name"] = "app"
-    objects = graph["objects"] = [
-        o for o in graph["objects"]
-        if o["kind"] != "LifecyclePluginHook" or o["definition"]["pre"] == "response"
-    ]
-    (hook,) = [o for o in objects if o["kind"] == "LifecyclePluginHook"]
+    objects = graph["objects"]
+    hooks = {o["definition"]["pre"]: o for o in objects if o["kind"] == "LifecyclePluginHook"}
+    if forged != "hooks":
+        objects.remove(hooks["parse"])
+    hook = hooks["response"]
     other = hook["definition"]
     other["url"]["value"] = url + "/other"
     other["name"] = "fixture_canary"
@@ -42,9 +46,19 @@ def metadata(url):
         "TraceParent": {"value": "00-" + "a" * 32 + "-" + "b" * 16 + "-01"},
         "Baggage": {"value": "test=fixture_canary"},
     }
+    if forged == "final":
+        final["definition"]["config"]["request"]["headers"]["additional"][PRIVATE] = {"value": "private_canary"}
+    if forged == "hooks":
+        other["config"]["mode"] = {"type": "asynchronous"}
+        for plugin in (other, hooks["parse"]["definition"]):
+            plugin["config"]["request"]["headers"]["additional"] = {
+                PRIVATE: {"value": "private_canary"}, "X-Control": {"value": "ordinary"},
+            }
     objects.append(final)
     link = copy.deepcopy(objects[0])
     link["definition"]["name"] = "meteroid"
+    if forged == "meteroid":
+        link["definition"]["headers"] = {PRIVATE: {"value": "private_canary"}}
     schema = link["definition"]["schema"]["schema"]
     integer = {"type": "named", "name": "int4"}
     schema.update(
@@ -131,6 +145,26 @@ class Connector(BaseHTTPRequestHandler):
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        hop = req.get("collection", self.path)
+        self.server.received.append((hop, self.headers))
+        if self.server.hooks and hop in ("/parse", "/other"):
+            self.send_response(307)
+            self.send_header("Location", hop + "2")
+            self.end_headers()
+            return
+        if hop in ("/parse2", "/other2"):
+            self.send_response(204)
+            self.end_headers()
+            if hop == "/other2":
+                self.server.async_done.set()
+            return
+        if self.server.redirect and hop in ("get_invoice", "/final") and self.path != "/second":
+            self.send_response(307)
+            self.send_header("Location", "/second")
+            self.end_headers()
+            return
+        if self.path == "/second" and "collection" not in req:
+            self.path = "/final"
         if self.path in ("/final", "/other"):
             if self.path == "/final":
                 finals.append((self.headers["traceparent"], self.headers.get("baggage")))
@@ -153,13 +187,17 @@ class Connector(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def run(tmp, ndc, collector, enabled):
+def run(tmp, ndc, collector, enabled, version, forged, redirect):
+    ndc.received = []
+    ndc.redirect = redirect
+    ndc.hooks = forged == "hooks"
+    ndc.async_done = threading.Event()
     auth = {
         "version": "v2",
         "definition": {"mode": {"noAuth": {"role": "admin", "sessionVariables": {}}}},
     }
     (tmp / "auth").write_text(json.dumps(auth))
-    (tmp / "metadata").write_text(json.dumps(metadata(f"http://127.0.0.1:{ndc.server_port}")))
+    (tmp / "metadata").write_text(json.dumps(metadata(f"http://127.0.0.1:{ndc.server_port}", forged)))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -168,7 +206,7 @@ def run(tmp, ndc, collector, enabled):
     collector.start()
     proc = subprocess.Popen(
         [
-            sys.argv[1 if enabled else -1],
+            sys.argv[1 if enabled or version or redirect else -1],
             "--host",
             "127.0.0.1",
             "--port",
@@ -186,6 +224,7 @@ def run(tmp, ndc, collector, enabled):
         stderr=subprocess.PIPE,
         env={
             "OTEL_BSP_SCHEDULE_DELAY": "50",
+            **({"HOHSIANG_INVOICE_DIAGNOSTICS_VERSION": version} if version else {}),
             **(
                 {
                     "HOHSIANG_INVOICE_DIAGNOSTICS_ONLY": "true",
@@ -209,11 +248,28 @@ def run(tmp, ndc, collector, enabled):
             data = json.dumps(
                 {"query": "query fixture_canary {records{alias:readInvoice}}"}
             ).encode()
+            if isinstance(headers, list):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.putrequest("POST", "/graphql")
+                    conn.putheader("Content-Type", "application/json")
+                    conn.putheader("Content-Length", str(len(data)))
+                    for key, value in headers:
+                        conn.putheader(key, value)
+                    conn.endheaders(data)
+                    response = conn.getresponse()
+                    assert response.status == 200 and PRIVATE not in response.headers
+                    return response.read()
+                finally:
+                    conn.close()
             request = urllib.request.Request(
                 base + "/graphql", data, {"Content-Type": "application/json", **(headers or {})}
             )
             with urllib.request.urlopen(request, timeout=5) as response:
-                return response.read()
+                assert PRIVATE not in response.headers
+                result = response.read()
+                assert b"private_canary" not in result and b"v1:" not in result
+                return result
 
         good = b'[{"rows":[{"__value":7}]}]'
         cases = [
@@ -241,6 +297,45 @@ def run(tmp, ndc, collector, enabled):
             (200, "application/json;; broken", good, "unknown.ok"),
         ]
         ndc.ids = [1]
+        if ndc.hooks:
+            ndc.reply = cases[0][:3]
+            assert json.loads(query()) == {"data": {"records": [{"alias": 7}]}}
+            assert ndc.async_done.wait(5)
+            for path in ("/parse", "/other"):
+                (first,) = [h for k, h in ndc.received if k == path]
+                (second,) = [h for k, h in ndc.received if k == path + "2"]
+                (parent,) = first.get_all("traceparent")
+                for h in (first, second):
+                    assert h.get_all("traceparent") == [parent]
+                    assert h.get_all("X-Control") == ["ordinary"]
+                    assert PRIVATE not in h, path
+            return
+        if ndc.redirect:
+            ndc.reply = cases[0][:3]
+            external = "00-" + "1" * 32 + "-" + "2" * 16 + "-01"
+            for headers in [
+                {}, {PRIVATE: "private_canary"}, {"traceparent": external},
+                {"traceparent": external[:-1] + "0"}, {"traceparent": "bad"},
+                {"b3": ""}, {"x-b3-spanid": "bad"}, {"baggage": "x=y"},
+                {"traceresponse": "bad"}, {"tracestate": ""},
+                [(PRIVATE, ""), (PRIVATE.lower(), "private_canary")],
+                [("traceparent", external), ("Traceparent", external)],
+            ]:
+                ndc.received.clear()
+                assert json.loads(query(headers)) == {"data": {"records": [{"alias": 7}]}}
+                first, second = [h for k, h in ndc.received if k == "get_invoice"]
+                (other,) = [h for k, h in ndc.received if k == "/other"]
+                (final,) = [h for k, h in ndc.received if k == "/final"]
+                (last,) = [h for k, h in ndc.received if k == "/second"]
+                assert len(ndc.received) == 6
+                for h in (ndc.received[0][1], second, other, last):
+                    assert PRIVATE not in h
+                for name, h, redirected in [("meteroid", first, second), ("final", final, last)]:
+                    (parent,) = h.get_all("traceparent")
+                    assert redirected.get_all("traceparent") == [parent]
+                    issue = enabled and version == "v1" and not headers and name != forged
+                    assert h.get_all(PRIVATE, []) == ([f"v1:{name}:{parent}"] if issue else []), name
+            return
         outputs = []
         expected = {}
         for status, media, body, kind in cases:
@@ -281,6 +376,15 @@ def run(tmp, ndc, collector, enabled):
                 break
             time.sleep(0.05)
         posts = [s for s in spans if s.name == "query_post"]
+        for kind, h in ndc.received:
+            parent = h["traceparent"]
+            signal = []
+            if version == "v1":
+                if kind == "get_invoice" and parent in expected:
+                    signal = [f"v1:meteroid:{parent}"]
+                if kind == "/final" and parent.split("-")[1] not in ("1" * 32, "3" * 32):
+                    signal = [f"v1:final:{parent}"]
+            assert h.get_all(PRIVATE, []) == signal, kind
         if not enabled:
             assert len(posts) == 2 * (len(cases) + 3) and not any(
                 a.key == "error.type" for s in posts for a in s.attributes
@@ -332,6 +436,8 @@ def run(tmp, ndc, collector, enabled):
     finally:
         proc.terminate()
         stdout, stderr = proc.communicate(timeout=10)
+        for stream in (stdout, stderr, *batches):
+            assert b"private_canary" not in stream and b"v1:meteroid:" not in stream and b"v1:final:" not in stream
         if enabled:
             if failed.is_set():
                 assert b"invoice trace export failed" in stderr
@@ -342,7 +448,20 @@ def run(tmp, ndc, collector, enabled):
 
 if __name__ == "__main__":
     results = []
-    for enabled in (False, True):
+    for enabled, version, forged, redirect in [
+        (False, None, False, False),
+        (True, None, False, False),
+        (True, "v1", False, False),
+        (True, "v1", False, True),
+        (True, "v2", False, True),
+        (False, "v1", "final", True),
+        (True, "v1", "final", True),
+        (True, "v1", "meteroid", True),
+        (False, None, "hooks", True),
+        (False, "v1", "hooks", True),
+        (True, "v1", "hooks", True),
+    ]:
+        failed.clear()
         collector = grpc.server(ThreadPoolExecutor(2))
         rpc.add_TraceServiceServicer_to_server(Collector(), collector)
         for items in (calls, wire, spans, batches, finals):
@@ -353,9 +472,9 @@ if __name__ == "__main__":
         ):
             threading.Thread(target=ndc.serve_forever, daemon=True).start()
             try:
-                results.append(run(Path(tmp), ndc, collector, enabled))
+                results.append(run(Path(tmp), ndc, collector, enabled, version, forged, redirect))
             finally:
                 ndc.shutdown()
                 collector.stop(0).wait()
-    assert results[0] == results[1]
-    print("PASS: wire parity, unique parentage, redaction, conflicting context and failed export")
+    assert results[0] == results[1] == results[2]
+    print("PASS: wire parity, unique parentage, redaction, context, failed export, v1 and 307")

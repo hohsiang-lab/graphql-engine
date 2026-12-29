@@ -2,8 +2,9 @@
 
 This package builds the patched Rust V3 engine from this repository's `v3/`
 source and publishes it as `devhohing/hasura-engine` for Linux/AMD64.
-The release Dockerfile preserves the original Rust, base-image, Cargo lock,
-and Debian snapshot pins.
+The release Dockerfile preserves the original Rust, base-image and Debian
+snapshot pins. It checks the fork's Cargo.lock (tracing-util also uses the
+already locked reqwest); engine-source.json retains the upstream checksum.
 
 ## Invoice join diagnostics (off by default)
 
@@ -14,6 +15,22 @@ Ordinary tracing can include raw requests and connector errors; do not mirror
 it to a diagnostic receiver. The exclusive processor retains only fixed local
 GraphQL ancestry and POST/send spans, without baggage, events, status text or
 links. Requests carrying trace context or baggage are excluded, not re-rooted.
+
+`X-Ngo-Invoice-Diag` is reserved, not authentication. GraphQL ingress checks
+original context (including any occurrence of this header) before stripping it.
+ONLY alone sends no signal. With `HOHSIANG_INVOICE_DIAGNOSTICS_VERSION=v1`
+also set, only a recording, sampled local root can mark the resolved join below
+or the independent synchronous `phone-policy-final` call, even on join error.
+Each first POST gets exactly `v1:meteroid:<traceparent>` or `v1:final:<traceparent>`
+using that send or plugin span. Redirects continue without this header. Never
+configure it in metadata, log it, forward it, or use it to grant access.
+
+Keep off unless separately approved: stop legacy outputs first, pin and verify
+both API consumers (default off) and Engine on every replica, verify an exclusive
+trusted route without redirects or context removal, and verify collector isolation
+and rollback. The switch does not detect mixed deployments. On drift stop both
+outputs, drain queues and disable the switches before reverting. Missing evidence
+is not proof a request was absent.
 
 Only the resolved `app.GetMeteroidInvoice` remote join on `app.meteroid`
 (`get_invoice`, v0.2, one variable set, no request rewrite) adds two fields to

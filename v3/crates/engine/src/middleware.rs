@@ -28,38 +28,36 @@ use super::types::RequestType;
 /// entry point and the exit point of the GraphQL request.
 pub async fn graphql_request_tracing_middleware(
     request_type: RequestType,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: Next,
 ) -> axum::response::Response {
     use tracing_util::*;
     let tracer = global_tracer();
     let path = "/graphql";
+    // Decide provenance from the original headers, before auth or plugin forwarding.
+    let original = request.headers().clone();
+    request.headers_mut().remove(invoice::PRIVATE);
 
     tracer
-        .in_span_async_with_parent_context(
-            path,
-            path,
-            SpanVisibility::User,
-            &request.headers().clone(),
-            || {
-                set_attribute_on_active_span(AttributeVisibility::Internal, "version", VERSION);
-                set_attribute_on_active_span(
-                    AttributeVisibility::Default,
-                    "request.type",
-                    request_type.to_str(),
-                );
-                Box::pin(async move {
-                    let mut response = next.run(request).await;
-                    get_text_map_propagator(|propagator| {
-                        propagator.inject_context(
-                            &Context::current(),
-                            &mut HeaderInjector(response.headers_mut()),
-                        );
-                    });
-                    TraceableHttpResponse::new(response, path)
-                })
-            },
-        )
+        .in_span_async_with_parent_context(path, path, SpanVisibility::User, &original, || {
+            set_attribute_on_active_span(AttributeVisibility::Internal, "version", VERSION);
+            set_attribute_on_active_span(
+                AttributeVisibility::Default,
+                "request.type",
+                request_type.to_str(),
+            );
+            Box::pin(async move {
+                let mut response = next.run(request).await;
+                response.headers_mut().remove(invoice::PRIVATE);
+                get_text_map_propagator(|propagator| {
+                    propagator.inject_context(
+                        &Context::current(),
+                        &mut HeaderInjector(response.headers_mut()),
+                    );
+                });
+                TraceableHttpResponse::new(response, path)
+            })
+        })
         .await
         .response
 }
